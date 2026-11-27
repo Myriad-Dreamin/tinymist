@@ -1,17 +1,6 @@
+import { addLinkTitles } from "./link-hover";
+
 const HTML_PREVIEW_SCROLL_KEY = "tinymist-html-preview-scroll";
-
-export function handleHtmlPreviewFrame(
-  kind: string,
-  payload: Uint8Array,
-  decoder = new TextDecoder(),
-): boolean {
-  if (kind === "html") {
-    replaceWithHtmlPreviewDocument(decoder.decode(payload));
-    return true;
-  }
-
-  return false;
-}
 
 function storeHtmlPreviewScroll() {
   const root = document.documentElement;
@@ -48,17 +37,52 @@ function restoreHtmlPreviewScroll() {
   }
 }
 
-function replaceWithHtmlPreviewDocument(html: string) {
+function writeHtmlPreviewDocument(html: string) {
   storeHtmlPreviewScroll();
   document.open();
   document.write(html);
   document.close();
 
-  const scheduleRestore = () =>
+  const finish = () => {
+    addLinkTitles(document);
     requestAnimationFrame(() => requestAnimationFrame(restoreHtmlPreviewScroll));
+  };
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", scheduleRestore, { once: true });
+    document.addEventListener("DOMContentLoaded", finish, { once: true });
   } else {
-    scheduleRestore();
+    finish();
   }
+}
+
+export function replaceWithHtmlPreviewDocument(initialHtml: string, url: string) {
+  const decoder = new TextDecoder();
+  const comma = ",".charCodeAt(0);
+  let lastHtml = initialHtml;
+
+  function connect() {
+    const ws = new WebSocket(url);
+    ws.binaryType = "arraybuffer";
+    ws.onopen = () => ws.send("current");
+    ws.onmessage = (event) => {
+      if (!(event.data instanceof ArrayBuffer)) {
+        return;
+      }
+      const bytes = new Uint8Array(event.data);
+      const separator = bytes.indexOf(comma);
+      if (separator < 0 || decoder.decode(bytes.subarray(0, separator)).trim() !== "html") {
+        return;
+      }
+      const html = decoder.decode(bytes.subarray(separator + 1));
+      if (html !== lastHtml) {
+        writeHtmlPreviewDocument(html);
+        lastHtml = html;
+      }
+    };
+    ws.onclose = () => {
+      setTimeout(connect, 1000);
+    };
+  }
+
+  writeHtmlPreviewDocument(initialHtml);
+  connect();
 }
