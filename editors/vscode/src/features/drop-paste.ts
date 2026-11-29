@@ -172,12 +172,14 @@ class DropOrPasteContext<A extends DropPasteAction> {
     const fileEntries = coalesce(
       await Promise.all(
         Array.from(dataTransfer, async ([mime, item]): Promise<MediaFileEntry | undefined> => {
-          if (!typstSupportedMimes.has(mime)) {
+          const file = item.asFile();
+          if (!file) {
             return;
           }
-
-          const file = item?.asFile();
-          if (!file) {
+          // SVG markup on the clipboard is not a file to keep, but a local `.svg` file is.
+          const isLocalSvg =
+            file.uri?.scheme === Schemes.file && extname(file.uri.path).toLowerCase() === ".svg";
+          if (!isLocalSvg && !typstSupportedMimes.has(mime)) {
             return;
           }
 
