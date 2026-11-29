@@ -3,7 +3,7 @@
 
 import * as vscode from "vscode";
 import * as path from "path";
-import { getDesiredNewFilePath } from "../../features/drop-paste";
+import { getDesiredNewFilePath, PasteResourceProvider } from "../../features/drop-paste";
 import type { Context } from ".";
 
 export async function getTests(ctx: Context) {
@@ -72,6 +72,47 @@ export async function getTests(ctx: Context) {
     suite.addTest("assets dir name", () =>
       pngTest(editor.document.uri, "$root/assets/$dir/$name", "assets/main/test.png"),
     );
+  });
+  await workspaceCtx.suite("pasteResource", async (suite) => {
+    const editor = await prepareMain("main.typ");
+    const paste = async (transfer: vscode.DataTransfer) => {
+      const source = new vscode.CancellationTokenSource();
+      try {
+        return await new PasteResourceProvider().provideDocumentPasteEdits(
+          editor.document,
+          [new vscode.Range(0, 0, 0, 0)],
+          transfer,
+          { triggerKind: vscode.DocumentPasteTriggerKind.Automatic, only: undefined },
+          source.token,
+        );
+      } finally {
+        source.dispose();
+      }
+    };
+
+    suite.addTest("ignore SVG clipboard markup", async () => {
+      const transfer = new vscode.DataTransfer();
+      transfer.set("image/svg+xml", new vscode.DataTransferItem("<svg/>"));
+      ctx.expect(await paste(transfer)).to.equal(undefined);
+    });
+    suite.addTest("paste local SVG file", async () => {
+      const uri = vscode.Uri.joinPath(baseUri, "assets", "Logo.SVG");
+      const file: vscode.DataTransferFile = {
+        name: "Logo.SVG",
+        uri,
+        data: async () => new Uint8Array(),
+      };
+      const item = new vscode.DataTransferItem(undefined);
+      item.asFile = () => file;
+      const transfer = new vscode.DataTransfer();
+      transfer.set("image/svg+xml", item);
+
+      const edits = await paste(transfer);
+      ctx.expect(edits).to.have.lengthOf(1);
+      // The reference is inserted by `additionalEdit`; `insertText` stays empty.
+      const text = edits![0].additionalEdit?.get(editor.document.uri)[0]?.newText;
+      ctx.expect(text).to.include('image("assets/Logo.SVG")');
+    });
   });
   await workspaceCtx.suite("getDesiredNewFilePathInSubFile", async (suite) => {
     const editor = await prepareMain("chapters/chapter1.typ");
