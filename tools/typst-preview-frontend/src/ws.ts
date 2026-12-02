@@ -457,7 +457,7 @@ export async function wsMain({ url, previewMode, isContentPreview }: WsArgs) {
         return;
       }
 
-      if (handleHtmlPreviewFrame(message[0] as string, message[1] as Uint8Array, url, dec)) {
+      if (handleHtmlPreviewFrame(message[0] as string, message[1] as Uint8Array, dec)) {
         return;
       }
 
