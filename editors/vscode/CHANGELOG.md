@@ -10,6 +10,30 @@ The changelog lines unspecified with authors are all written by the @Myriad-Drea
 - [CHANGELOG-2025.md](https://github.com/Myriad-Dreamin/tinymist/blob/main/CHANGELOG/CHANGELOG-2025.md)
 - [CHANGELOG-2024.md](https://github.com/Myriad-Dreamin/tinymist/blob/main/CHANGELOG/CHANGELOG-2024.md)
 
+## v0.15.14 - [2026-12-02]
+
+### Server
+
+* (Fix) Recorded VFS revision when updating recent source to preserve incremental reparse bases across eviction by @michaelarnoldus-sea in https://github.com/Myriad-Dreamin/tinymist/pull/2782
+* (Fix) Preserved earlier VFS invalidations when a later file in the same changeset is unchanged by @SAY-5 in https://github.com/Myriad-Dreamin/tinymist/pull/2796
+* (Fix) Avoided panicking on inverted completion ranges for spread or named-argument dots by @SAY-5 in https://github.com/Myriad-Dreamin/tinymist/pull/2671
+* (Fix) Accepted `--root` paths containing `..` by @fingolfin in https://github.com/Myriad-Dreamin/tinymist/pull/2764
+* (Fix) Avoided `output path is a directory` errors when a sibling folder shares the source file stem by @yusancky in https://github.com/Myriad-Dreamin/tinymist/pull/2768
+* (Fix) Reported the version on the first line of `tinymist --version` in https://github.com/Myriad-Dreamin/tinymist/pull/2774
+
+### Preview
+
+* (Fix) Let modifier shortcuts and arrow keys reach the browser by @wolframm in https://github.com/Myriad-Dreamin/tinymist/pull/2727
+* (Fix) Scrolled preview to a cursor at the start of a word or line by @Smavl in https://github.com/Myriad-Dreamin/tinymist/pull/2767
+* (Fix) Let clicks on links focus the preview panel instead of starting a drag by @6801318d8d in https://github.com/Myriad-Dreamin/tinymist/pull/2779
+
+### Misc
+
+* Bumped `rustix` to 1.1.6 by @selfisekai in https://github.com/Myriad-Dreamin/tinymist/pull/2769
+* Filled in the for-LLM UI specifications for VS Code and Neovim in https://github.com/Myriad-Dreamin/tinymist/pull/2758
+
+**Full Changelog**: https://github.com/Myriad-Dreamin/tinymist/compare/v0.15.12...v0.15.14
+
 ## v0.15.12 - [2026-11-03]
 
 ### Server
