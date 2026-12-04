@@ -132,11 +132,10 @@ pub fn to_lsp_position(
     }
 
     let line_index = typst_source.lines().byte_to_line(typst_offset).unwrap();
-    let column_index = typst_source.lines().byte_to_column(typst_offset).unwrap();
 
     let lsp_line = line_index as u32;
     let lsp_column = match lsp_position_encoding {
-        PositionEncoding::Utf8 => column_index as u32,
+        PositionEncoding::Utf8 => typst_source.lines().byte_to_column(typst_offset).unwrap() as u32,
         PositionEncoding::Utf16 => {
             // See the implementation of `position_to_offset` for discussion
             // relevant to this function.
@@ -192,6 +191,173 @@ pub fn to_lsp_range(
     let lsp_end = to_lsp_position(typst_end, lsp_position_encoding, typst_source);
 
     LspRange::new(lsp_start, lsp_end)
+}
+
+const CHECKPOINT_STEP: usize = 4096;
+
+fn utf16_len(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.encode_utf16().count()
+    }
+}
+
+/// Incremental UTF-16 column table for a single line, recording one
+/// `(byte_offset, utf16_col)` checkpoint every `CHECKPOINT_STEP` bytes.
+#[derive(Default)]
+struct LineCheckpoints {
+    points: Vec<(usize, usize)>,
+    tip: (usize, usize),
+}
+
+impl LineCheckpoints {
+    fn reset(&mut self) {
+        self.points.clear();
+        self.tip = (0, 0);
+    }
+
+    fn utf16_col(&mut self, line_text: &str, byte_offset: usize) -> usize {
+        if byte_offset == self.tip.0 {
+            return self.tip.1;
+        }
+        if byte_offset < self.tip.0 {
+            let idx = self.points.partition_point(|&(b, _)| b <= byte_offset);
+            let (base_byte, base_utf16) = idx.checked_sub(1).map_or((0, 0), |i| self.points[i]);
+            return base_utf16 + utf16_len(&line_text[base_byte..byte_offset]);
+        }
+
+        let (mut cur_byte, mut cur_utf16) = self.tip;
+        while cur_byte < byte_offset {
+            let target = (cur_byte + CHECKPOINT_STEP).min(byte_offset);
+            let next_byte = line_text.ceil_char_boundary(target);
+            cur_utf16 += utf16_len(&line_text[cur_byte..next_byte]);
+            cur_byte = next_byte;
+
+            let last_cp = self.points.last().map_or(0, |&(b, _)| b);
+            if cur_byte - last_cp >= CHECKPOINT_STEP {
+                self.points.push((cur_byte, cur_utf16));
+            }
+        }
+        self.tip = (cur_byte, cur_utf16);
+        cur_utf16
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LineSpan {
+    line: usize,
+    start: usize,
+    end: usize,
+    utf16_start: usize,
+    is_ascii: bool,
+}
+
+/// Lazy UTF-16 line index built on top of [`Source::lines`].
+///
+/// Construction is `O(1)` with no allocations. Retains the most recently
+/// queried line with `O(1)` same-line pure-ASCII lookups and incremental
+/// 4096-byte checkpoints for non-ASCII or final lines.
+pub struct LineIndex {
+    source: Source,
+    current: Option<LineSpan>,
+    checkpoints: LineCheckpoints,
+}
+
+impl LineIndex {
+    /// Creates a lazy line index for `source`.
+    pub fn new(source: Source) -> Self {
+        Self {
+            source,
+            current: None,
+            checkpoints: LineCheckpoints::default(),
+        }
+    }
+
+    fn resolve_line(&mut self, offset: usize) -> LineSpan {
+        if let Some(span) = self.current
+            && offset >= span.start
+            && offset < span.end
+        {
+            return span;
+        }
+        let lines = self.source.lines();
+        let line = lines.byte_to_line(offset).unwrap();
+        if let Some(span) = self.current
+            && span.line == line
+        {
+            return span;
+        }
+
+        let start = lines.line_to_byte(line).unwrap();
+        let utf16_start = lines.byte_to_utf16(start).unwrap();
+        let (end, is_ascii) = match lines.line_to_byte(line + 1) {
+            Some(next_start) => {
+                let next_utf16 = lines.byte_to_utf16(next_start).unwrap();
+                (next_start, next_start - start == next_utf16 - utf16_start)
+            }
+            None => (lines.len_bytes(), false),
+        };
+
+        let span = LineSpan {
+            line,
+            start,
+            end,
+            utf16_start,
+            is_ascii,
+        };
+        self.current = Some(span);
+        self.checkpoints.reset();
+        span
+    }
+
+    fn line_and_utf16_col(&mut self, offset: usize) -> (usize, usize, usize) {
+        let span = self.resolve_line(offset);
+        let rel_byte = offset - span.start;
+        let col = if span.is_ascii {
+            rel_byte
+        } else {
+            let line_text = &self.source.text()[span.start..span.end];
+            self.checkpoints.utf16_col(line_text, rel_byte)
+        };
+        (span.line, span.utf16_start, col)
+    }
+
+    /// Converts a UTF-8 byte offset to a UTF-16 offset from the start of the source.
+    pub fn byte_to_utf16(&mut self, offset: usize) -> Option<usize> {
+        if !self.source.text().is_char_boundary(offset) {
+            return None;
+        }
+        let (_, utf16_start, col) = self.line_and_utf16_col(offset);
+        Some(utf16_start + col)
+    }
+
+    /// Converts a Typst UTF-8 byte offset to an LSP position.
+    /// Panics on mid-codepoint offsets (matching [`to_lsp_position`]).
+    pub fn to_lsp_position(&mut self, offset: usize, encoding: PositionEncoding) -> LspPosition {
+        if offset > self.source.lines().len_bytes() {
+            return LspPosition::new(self.source.lines().len_lines() as u32, 0);
+        }
+        match encoding {
+            PositionEncoding::Utf8 => to_lsp_position(offset, encoding, &self.source),
+            PositionEncoding::Utf16 => {
+                assert!(self.source.text().is_char_boundary(offset));
+                let (line, _, col) = self.line_and_utf16_col(offset);
+                LspPosition::new(line as u32, col as u32)
+            }
+        }
+    }
+
+    /// Computes the encoded length of an ordered UTF-8 byte range on char boundaries.
+    pub fn encoded_len(&mut self, range: Range<usize>, encoding: PositionEncoding) -> usize {
+        match encoding {
+            PositionEncoding::Utf8 => range.end - range.start,
+            PositionEncoding::Utf16 => {
+                let start = self.byte_to_utf16(range.start).unwrap();
+                self.byte_to_utf16(range.end).unwrap() - start
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -369,5 +535,64 @@ mod test {
         assert_eq!(emoji_position, emoji_actual);
         assert_eq!(post_emoji_position, post_emoji_actual);
         assert_eq!(end_position, end_actual);
+    }
+
+    #[test]
+    fn line_index_matches_source_lines() {
+        let cases = [
+            "plain ascii\nsecond line",
+            "a\u{00e9}\u{4e2d}\u{1f600}",
+            "ascii\r\n#let msg = \"a\u{00e9}\u{1f600}\u{4e2d}\u{1d54f}b\"\u{2028}\n\n#let tail = \"end\u{00e9}\"",
+        ];
+        for text in cases {
+            let source = Source::detached(text);
+            let mut index = LineIndex::new(source.clone());
+            let raw = source.text();
+            for offset in 0..=raw.len() {
+                assert_eq!(
+                    index.byte_to_utf16(offset),
+                    source.lines().byte_to_utf16(offset),
+                    "utf16 at {offset} in {text:?}"
+                );
+                if raw.is_char_boundary(offset) {
+                    for enc in [PositionEncoding::Utf16, PositionEncoding::Utf8] {
+                        assert_eq!(
+                            index.to_lsp_position(offset, enc),
+                            to_lsp_position(offset, enc, &source),
+                            "pos at {offset} {enc:?}"
+                        );
+                    }
+                }
+            }
+            assert_eq!(
+                index.to_lsp_position(raw.len() + 10, PositionEncoding::Utf16),
+                to_lsp_position(raw.len() + 10, PositionEncoding::Utf16, &source)
+            );
+            assert_eq!(
+                index.encoded_len(0..raw.len(), PositionEncoding::Utf16),
+                source.lines().len_utf16()
+            );
+        }
+        // Sparse prefix lookup must not scan past the queried offset.
+        let sparse = Source::detached(format!("x/*{}\n*/", "\u{00e9}".repeat(1000)));
+        let mut sparse_index = LineIndex::new(sparse);
+        assert_eq!(
+            sparse_index.to_lsp_position(1, PositionEncoding::Utf16),
+            LspPosition::new(0, 1)
+        );
+        assert_eq!(sparse_index.checkpoints.tip.0, 1);
+        assert_eq!(sparse_index.byte_to_utf16(0), Some(0));
+        // Large Unicode line uses 4096-byte strided checkpoints and supports backward lookup.
+        let long = Source::detached("\u{00e9}".repeat(5000));
+        let mut long_index = LineIndex::new(long.clone());
+        let len = long.text().len();
+        assert_eq!(long_index.byte_to_utf16(len), Some(5000));
+        assert_eq!(long_index.checkpoints.points.len(), 2);
+        for probe in [0, 2, 4094, 4096, 4098, 8192, 9998, len] {
+            assert_eq!(
+                long_index.byte_to_utf16(probe),
+                long.lines().byte_to_utf16(probe)
+            );
+        }
     }
 }

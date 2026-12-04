@@ -311,6 +311,7 @@ pub(crate) struct Tokenizer {
     pos_offset: usize,
     output: Vec<SemanticToken>,
     source: Source,
+    line_index: crate::lsp_typst_boundary::LineIndex,
     ei: ExprInfo,
     encoding: PositionEncoding,
 
@@ -330,6 +331,7 @@ impl Tokenizer {
             curr_pos: LspPosition::new(0, 0),
             pos_offset: 0,
             output: Vec::new(),
+            line_index: crate::lsp_typst_boundary::LineIndex::new(source.clone()),
             source,
             ei,
             allow_multiline_token,
@@ -392,7 +394,6 @@ impl Tokenizer {
             range,
         } = token;
 
-        use crate::lsp_typst_boundary;
         use lsp_types::Position;
         let utf8_start = range.start;
         if self.pos_offset > utf8_start {
@@ -407,27 +408,18 @@ impl Tokenizer {
             return;
         }
 
-        let position = lsp_typst_boundary::to_lsp_position(utf8_start, self.encoding, &self.source);
+        let position = self.line_index.to_lsp_position(utf8_start, self.encoding);
 
         let delta = self.curr_pos.delta(&position);
-
-        let encode_length = |s, t| {
-            match self.encoding {
-                PositionEncoding::Utf8 => t - s,
-                PositionEncoding::Utf16 => {
-                    // todo: whether it is safe to unwrap
-                    let utf16_start = self.source.lines().byte_to_utf16(s).unwrap();
-                    let utf16_end = self.source.lines().byte_to_utf16(t).unwrap();
-                    utf16_end - utf16_start
-                }
-            }
-        };
 
         if self.allow_multiline_token {
             self.output.push(SemanticToken {
                 delta_line: delta.delta_line,
                 delta_start: delta.delta_start,
-                length: encode_length(utf8_start, utf8_end) as u32,
+                length: self
+                    .line_index
+                    .encoded_len(utf8_start..utf8_end, self.encoding)
+                    as u32,
                 token_type: token_type as u32,
                 token_modifiers_bitset: modifiers.bitset(),
             });
@@ -443,7 +435,10 @@ impl Tokenizer {
                 .lines()
                 .line_to_byte((self.curr_pos.line + 1) as usize)
                 .unwrap_or(source_len);
-            let inline_length = encode_length(utf8_start, utf8_end.min(next_offset)) as u32;
+            let inline_length = self
+                .line_index
+                .encoded_len(utf8_start..utf8_end.min(next_offset), self.encoding)
+                as u32;
             if inline_length != 0 {
                 self.output.push(SemanticToken {
                     delta_line: delta.delta_line,
@@ -471,7 +466,10 @@ impl Tokenizer {
                 };
 
                 if utf8_cursor < next_offset {
-                    let inline_length = encode_length(utf8_cursor, next_offset) as u32;
+                    let inline_length = self
+                        .line_index
+                        .encoded_len(utf8_cursor..next_offset, self.encoding)
+                        as u32;
                     self.output.push(SemanticToken {
                         delta_line: delta_line + 1,
                         delta_start: 0,
@@ -730,5 +728,31 @@ mod tests {
         // Because modifiers are encoded in a 32 bit bitmask, we can't have more than 32
         // modifiers
         assert!(Modifier::iter().len() <= 32);
+    }
+
+    #[test]
+    fn semantic_tokens_unicode_multiline_lengths() {
+        let text = "/*\r\n\u{00e9}\u{4e2d}\u{1f600}\u{2028}word\n*/";
+        crate::tests::run_with_sources(text, |verse, path| {
+            crate::tests::run_with_ctx(verse, path, &|ctx, path| {
+                let source = ctx.source_by_path(&path).unwrap();
+                let ei = ctx.shared().expr_stage(&source);
+                for (multiline, expected_lens) in [(true, vec![16u32]), (false, vec![4, 5, 5, 2])] {
+                    let mut tok = Tokenizer::new(
+                        source.clone(),
+                        ei.clone(),
+                        multiline,
+                        PositionEncoding::Utf16,
+                    );
+                    tok.tokenize_tree(&LinkedNode::new(source.root()), ModifierSet::empty());
+                    let lens: Vec<u32> = tok.output.iter().map(|t| t.length).collect();
+                    let dlines: Vec<u32> = tok.output.iter().map(|t| t.delta_line).collect();
+                    let dstarts: Vec<u32> = tok.output.iter().map(|t| t.delta_start).collect();
+                    assert_eq!(lens, expected_lens, "multiline={multiline}");
+                    assert_eq!(dlines, if multiline { vec![0] } else { vec![0, 1, 1, 1] });
+                    assert!(dstarts.iter().all(|&d| d == 0));
+                }
+            });
+        });
     }
 }
