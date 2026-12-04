@@ -57,40 +57,64 @@ impl TypeChecker<'_> {
             this: &TypeChecker<'_>,
             lbs: impl IntoIterator<Item = &'a Ty>,
             acc: &mut Option<Interned<str>>,
+            seen: &mut FxHashMap<DeclExpr, bool>,
         ) -> Option<()> {
             let mut any = false;
             for lb in lbs {
                 any = true;
-                visit(this, lb, acc)?;
+                visit(this, lb, acc, seen)?;
             }
             any.then_some(())
         }
 
-        fn visit(this: &TypeChecker<'_>, ty: &Ty, acc: &mut Option<Interned<str>>) -> Option<()> {
+        fn visit(
+            this: &TypeChecker<'_>,
+            ty: &Ty,
+            acc: &mut Option<Interned<str>>,
+            seen: &mut FxHashMap<DeclExpr, bool>,
+        ) -> Option<()> {
             match ty {
                 Ty::Value(ins) => match &ins.val {
                     Value::Str(s) => unify(acc, Interned::new_str(s.as_str())),
                     _ => None,
                 },
                 Ty::Var(v) => {
+                    // The bounds of a variable may refer back to the variable
+                    // itself (for example `i = f(i)` for a function `f` that
+                    // returns one of its parameters, a shape reached by
+                    // `while` loops calling functions with their own `while`
+                    // loops). Bail out on an active cycle (no unique constant
+                    // key) and skip already-completed variables in DAGs.
+                    match seen.get(&v.def) {
+                        Some(false) => return None,
+                        Some(true) => return Some(()),
+                        None => {
+                            seen.insert(v.def.clone(), false);
+                        }
+                    }
                     let bounds = this.info.vars.get(&v.def)?;
                     let bounds_guard = bounds.bounds.bounds().read();
-                    visit_lbs(this, bounds_guard.lbs.iter(), acc)
+                    let res = visit_lbs(this, bounds_guard.lbs.iter(), acc, seen);
+                    if res.is_some() {
+                        seen.insert(v.def.clone(), true);
+                    }
+                    res
                 }
-                Ty::Let(bounds) => visit_lbs(this, bounds.lbs.iter(), acc),
+                Ty::Let(bounds) => visit_lbs(this, bounds.lbs.iter(), acc, seen),
                 Ty::Union(types) => {
                     for ty in types.iter() {
-                        visit(this, ty, acc)?;
+                        visit(this, ty, acc, seen)?;
                     }
                     Some(())
                 }
-                Ty::Param(p) => visit(this, &p.ty, acc),
+                Ty::Param(p) => visit(this, &p.ty, acc, seen),
                 _ => None,
             }
         }
 
         let mut acc = None;
-        visit(self, ty, &mut acc)?;
+        let mut seen = FxHashMap::default();
+        visit(self, ty, &mut acc, &mut seen)?;
         acc
     }
 
