@@ -6697,7 +6697,7 @@ dependencies = [
  "sync-ls",
  "temp-env",
  "tempfile",
- "tinymist-assets 0.15.14-rc1",
+ "tinymist-assets 0.15.14 (registry+https://github.com/rust-lang/crates.io-index)",
  "tinymist-dap",
  "tinymist-debug",
  "tinymist-l10n",
@@ -6764,13 +6764,13 @@ dependencies = [
 
 [[package]]
 name = "tinymist-assets"
-version = "0.15.14-rc1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f9de70420c1088518101f7694b825e885241dc38f0a4ecb799e4aefe420a7fb"
+version = "0.15.14"
 
 [[package]]
 name = "tinymist-assets"
 version = "0.15.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7a4fdfdb15887ddb208213b309577521d70e0c7cc11c0ad753cfed46d14e303"
 
 [[package]]
 name = "tinymist-bench-font-load"
@@ -6827,7 +6827,7 @@ dependencies = [
  "sync-ls",
  "temp-env",
  "tinymist",
- "tinymist-assets 0.15.14-rc1",
+ "tinymist-assets 0.15.14 (registry+https://github.com/rust-lang/crates.io-index)",
  "tinymist-debug",
  "tinymist-l10n",
  "tinymist-preview",
@@ -7004,7 +7004,7 @@ dependencies = [
  "reflexo-vec2svg",
  "serde",
  "serde_json",
- "tinymist-assets 0.15.14-rc1",
+ "tinymist-assets 0.15.14 (registry+https://github.com/rust-lang/crates.io-index)",
  "tinymist-std",
  "tinymist-task",
  "tinymist-tests",
@@ -7263,7 +7263,7 @@ dependencies = [
  "sha2",
  "smallvec",
  "svgtypes",
- "tinymist-assets 0.15.14-rc1",
+ "tinymist-assets 0.15.14 (registry+https://github.com/rust-lang/crates.io-index)",
  "tinymist-preview",
  "tinymist-std",
  "tinymist-tests",
