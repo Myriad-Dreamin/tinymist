@@ -1795,12 +1795,26 @@ impl Joiner {
     }
 
     fn is_none_like(ty: &Ty) -> bool {
-        matches!(
-            ty,
+        use typst::foundations::{NoneValue, Type, Value};
+        match ty {
             Ty::Builtin(
-                BuiltinTy::Space | BuiltinTy::None | BuiltinTy::Clause | BuiltinTy::FlowNone
-            )
-        )
+                BuiltinTy::Space | BuiltinTy::None | BuiltinTy::Clause | BuiltinTy::FlowNone,
+            ) => true,
+            Ty::Builtin(BuiltinTy::Type(ty)) => *ty == Type::of::<NoneValue>(),
+            Ty::Value(v) => matches!(v.val, Value::None),
+            _ => false,
+        }
+    }
+
+    fn is_content_like(ty: &Ty) -> bool {
+        use typst::foundations::{Content, Type, Value};
+        match ty {
+            Ty::Builtin(BuiltinTy::Content(..)) => true,
+            Ty::Builtin(BuiltinTy::Type(ty)) => *ty == Type::of::<Content>(),
+            Ty::Value(v) => matches!(v.val, Value::Content(..)),
+            Ty::Unary(un) if un.op == UnaryOp::Context => true,
+            _ => false,
+        }
     }
 
     fn split_control(child: Ty) -> ControlSplit {
@@ -1879,10 +1893,12 @@ impl Joiner {
         if matches!(self.definite, Ty::Any) && !matches!(child, Ty::Any) {
             self.definite = Ty::Builtin(BuiltinTy::None);
         }
+        if Self::is_content_like(&self.definite) && Self::is_content_like(&child) {
+            self.definite = Ty::Builtin(BuiltinTy::Content(None));
+            return;
+        }
 
         match (child, &self.definite) {
-            (Ty::Builtin(BuiltinTy::Space | BuiltinTy::None), _) => {}
-            (Ty::Builtin(BuiltinTy::Clause | BuiltinTy::FlowNone), _) => {}
             (Ty::Any, _) => self.definite = Ty::Any,
             (Ty::Var(var), _) => self.possibles.push(Ty::Var(var)),
             // todo: check possibles
@@ -2137,6 +2153,46 @@ mod context_type_tests {
                     Ty::Any,
                     "parameter constraint inside context body must still be inferred"
                 );
+            });
+        });
+    }
+}
+
+#[cfg(test)]
+mod block_join_tests {
+    use super::*;
+
+    #[test]
+    fn block_preserves_return_after_void_and_local_func_and_joins_content() {
+        let source = concat!(
+            "#let after-assert(x) = { assert(x != none); (x,) }\n",
+            "#let after-insert(..a) = { let d = a.named(); if true { d.insert(\"k\", 1) }; [ok] }\n",
+            "#let after-local-fn(x) = { let helper(v) = (v,); helper(x) }\n",
+            "#let two-content() = { [alpha]; [beta] }\n",
+        );
+        crate::tests::run_with_sources(source, |verse, path| {
+            crate::tests::run_with_ctx(verse, path, &|ctx, path| {
+                let src = ctx.source_by_path(&path).unwrap();
+                let info = ctx.type_check(&src);
+                let ret_of = |name: &str| {
+                    let bounds = info
+                        .vars
+                        .values()
+                        .find(|v| v.name().as_ref() == name)
+                        .unwrap();
+                    let Ty::Func(sig) = info.simplify(bounds.as_type(), true) else {
+                        panic!("expected func for {name}");
+                    };
+                    sig.body.clone().unwrap()
+                };
+
+                assert!(matches!(ret_of("after-assert"), Ty::Tuple(_)));
+                assert!(matches!(
+                    ret_of("after-insert"),
+                    Ty::Builtin(BuiltinTy::Content(_))
+                ));
+                assert!(matches!(ret_of("after-local-fn"), Ty::Tuple(_)));
+                assert_eq!(ret_of("two-content"), Ty::Builtin(BuiltinTy::Content(None)));
             });
         });
     }

@@ -1,9 +1,10 @@
 ---
 source: crates/tinymist-query/src/analysis.rs
+assertion_line: 381
 expression: result
 input_file: crates/tinymist-query/src/fixtures/type_check/mutation_methods.typ
 ---
-"array-push" = () => Type(none)
+"array-push" = () => None
 "a" = Array<1>
 "dict-insert" = () => Any
 "d" = {}
