@@ -1542,13 +1542,18 @@ struct FunctionResultantCloser<'a> {
     params: FxHashSet<DeclExpr>,
     visiting: FxHashSet<DeclExpr>,
     visited: usize,
+    steps: usize,
+    depth: usize,
     environment: usize,
     environments: FxHashMap<(usize, FunctionResultantEnvironmentTransition), usize>,
-    memo: FxHashMap<(usize, Ty, bool), Option<Ty>>,
+    var_memo: FxHashMap<(usize, DeclExpr, bool), Option<Ty>>,
+    node_memo: FxHashMap<(usize, std::mem::Discriminant<Ty>, usize, bool), Option<Ty>>,
 }
 
 impl<'a> FunctionResultantCloser<'a> {
     const NODE_BUDGET: usize = 4096;
+    const STEP_BUDGET: usize = 16_384;
+    const MAX_DEPTH: usize = 48;
 
     fn new(vars: &'a FxHashMap<DeclExpr, TypeVarBounds>, params: FxHashSet<DeclExpr>) -> Self {
         Self {
@@ -1556,9 +1561,12 @@ impl<'a> FunctionResultantCloser<'a> {
             params,
             visiting: FxHashSet::default(),
             visited: 0,
+            steps: 0,
+            depth: 0,
             environment: 0,
             environments: FxHashMap::default(),
-            memo: FxHashMap::default(),
+            var_memo: FxHashMap::default(),
+            node_memo: FxHashMap::default(),
         }
     }
 
@@ -1673,25 +1681,46 @@ impl<'a> FunctionResultantCloser<'a> {
 
 impl TyMutator for FunctionResultantCloser<'_> {
     fn mutate(&mut self, ty: &Ty, pol: bool) -> Option<Ty> {
-        let key = (self.environment, ty.clone(), pol);
-        if let Some(result) = self.memo.get(&key) {
+        self.steps += 1;
+        if self.steps > Self::STEP_BUDGET
+            || self.visited > Self::NODE_BUDGET
+            || self.depth >= Self::MAX_DEPTH
+        {
+            return None;
+        }
+
+        let env = self.environment;
+        if let Ty::Var(var) = ty {
+            let key = (env, var.def.clone(), pol);
+            if let Some(result) = self.var_memo.get(&key) {
+                return result.clone();
+            }
+            self.depth += 1;
+            let result = if matches!(var.def.as_ref(), Decl::Generated(_))
+                && (!pol
+                    || self
+                        .vars
+                        .get(&var.def)
+                        .is_some_and(|b| b.bounds.bounds().read().lbs.is_empty()))
+            {
+                None
+            } else {
+                self.lower_bounds_of(var)
+            };
+            self.depth -= 1;
+            self.var_memo.insert(key, result.clone());
+            return result;
+        }
+
+        let node_key = ty.interned_id().map(|(disc, addr)| (env, disc, addr, pol));
+        if let Some(key) = node_key
+            && let Some(result) = self.node_memo.get(&key)
+        {
             return result.clone();
         }
 
+        self.depth += 1;
         let result = match ty {
-            Ty::Var(var) => {
-                if matches!(var.def.as_ref(), Decl::Generated(_))
-                    && (!pol
-                        || self
-                            .vars
-                            .get(&var.def)
-                            .is_some_and(|b| b.bounds.bounds().read().lbs.is_empty()))
-                {
-                    None
-                } else {
-                    self.lower_bounds_of(var)
-                }
-            }
             Ty::Let(bounds) => Some(Ty::Let(Interned::new(self.close_bounds(bounds)))),
             Ty::Func(sig) => self
                 .close_scoped_sig(sig, pol)
@@ -1701,7 +1730,11 @@ impl TyMutator for FunctionResultantCloser<'_> {
                 .map(|sig| Ty::Pattern(Interned::new(sig))),
             _ => self.mutate_rec(ty, pol),
         };
-        self.memo.insert(key, result.clone());
+        self.depth -= 1;
+
+        if let Some(key) = node_key {
+            self.node_memo.insert(key, result.clone());
+        }
         result
     }
 }
