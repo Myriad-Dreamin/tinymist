@@ -36,7 +36,7 @@ use typst_shim::syntax::VirtualPathExt;
 
 use super::{
     AnalysisComponent, CachedScopeType, ComponentCoordinator, DependencyAdmission, ExprStage,
-    LspQuerySnapshot, apply_callsite_arg_overlay, scope_type_check, single_scope_type_info,
+    LspQuerySnapshot, apply_callsite_arg_overlay, scope_type_check_cached,
     type_check_file_incremental,
 };
 use crate::adt::revision::{RevisionLock, RevisionManager, RevisionManagerLike, RevisionSlot};
@@ -1103,12 +1103,13 @@ impl SharedContext {
 
     /// Demands a single scope (`FileScope` or `FuncScope`) on demand using the
     /// per-scope incremental cache with dependency-interface early-cutoff.
+    #[allow(dead_code)]
     pub(crate) fn scope_type_check(
         self: &Arc<Self>,
         scope_id: &ScopeId,
         need_fresh_spans: bool,
     ) -> Option<Arc<ScopeTypeInfo>> {
-        scope_type_check(self.clone(), scope_id, need_fresh_spans)
+        scope_type_check_cached(self.clone(), scope_id, need_fresh_spans).map(|c| c.info)
     }
 
     /// Demands ONLY the single scope enclosing `span` (plus its transitive
@@ -1119,10 +1120,17 @@ impl SharedContext {
         source: &Source,
         span: Span,
     ) -> Arc<TypeInfo> {
+        let component = self.analysis_component(source.id());
+        if component.is_current()
+            && let Some(result) = component.type_check.get()
+            && let Some(ti) = result.get(&source.id())
+        {
+            return ti.clone();
+        }
         let ei = self.expr_stage(source);
         let scope_id = ei.scope_index.scope_at_span(source, span);
-        if let Some(scope_info) = self.scope_type_check(&scope_id, true) {
-            return single_scope_type_info(&ei, &scope_info);
+        if let Some(cached) = scope_type_check_cached(self.clone(), &scope_id, true) {
+            return cached.single_type_info(&ei);
         }
         self.type_check(source)
     }
@@ -1294,16 +1302,27 @@ impl SharedContext {
         source: &Source,
         span: Span,
     ) -> Option<(Arc<TypeInfo>, Ty)> {
+        // Fast path: if full-file TypeInfo is already materialized in this
+        // revision (e.g. during SCIP/packageDocs), serve in O(1) with zero cloning.
+        let component = self.analysis_component(source.id());
+        if component.is_current()
+            && let Some(result) = component.type_check.get()
+            && let Some(ti) = result.get(&source.id())
+        {
+            let ty = ti.type_of_span(span)?;
+            return Some((ti.clone(), ty));
+        }
+
         let ei = self.expr_stage(source);
         let scope_id = ei.scope_index.scope_at_span(source, span);
 
         // 1. Try cached scope first without forcing span refresh (handles
         //    unchanged files and top-level `FuncScope` decl spans with 0 work!).
-        if let Some(scope_info) = self.scope_type_check(&scope_id, false) {
-            if let Some(ty) = scope_info.type_of_span(span) {
-                return Some((single_scope_type_info(&ei, &scope_info), ty));
+        if let Some(cached) = scope_type_check_cached(self.clone(), &scope_id, false) {
+            if let Some(ty) = cached.info.type_of_span(span) {
+                return Some((cached.single_type_info(&ei), ty));
             }
-            if let ScopeTypeResult::Func { sig, .. } = &scope_info.result
+            if let ScopeTypeResult::Func { sig, .. } = &cached.info.result
                 && ei
                     .scope_index
                     .scopes
@@ -1311,15 +1330,15 @@ impl SharedContext {
                     .and_then(|b| b.decl.as_ref())
                     .is_some_and(|d| d.span() == span)
             {
-                return Some((single_scope_type_info(&ei, &scope_info), sig.clone()));
+                return Some((cached.single_type_info(&ei), sig.clone()));
             }
         }
 
         // 2. Refresh ONLY this single scope if spans shifted after an edit.
-        if let Some(scope_info) = self.scope_type_check(&scope_id, true)
-            && let Some(ty) = scope_info.type_of_span(span)
+        if let Some(cached) = scope_type_check_cached(self.clone(), &scope_id, true)
+            && let Some(ty) = cached.info.type_of_span(span)
         {
-            return Some((single_scope_type_info(&ei, &scope_info), ty));
+            return Some((cached.single_type_info(&ei), ty));
         }
 
         // 3. Fallback for spans not contained in the resolved scope mapping.
@@ -1333,9 +1352,8 @@ impl SharedContext {
         let source = self.source_by_id(id).ok()?;
         let ei = self.expr_stage(&source);
         let scope_id = ei.scope_index.scope_at_span(&source, node.span());
-        let ty_chk = self
-            .scope_type_check(&scope_id, true)
-            .map(|s| single_scope_type_info(&ei, &s))
+        let ty_chk = scope_type_check_cached(self.clone(), &scope_id, true)
+            .map(|c| c.single_type_info(&ei))
             .unwrap_or_else(|| self.type_check(&source));
 
         let span_ty = ty_chk.type_of_span(node.span());

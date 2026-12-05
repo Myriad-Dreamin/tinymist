@@ -70,6 +70,8 @@ pub enum ScopeTypeResult {
         named_exports: FxHashMap<StrRef, Ty>,
         /// Span-free 128-bit hash of each exported declaration's frozen type.
         export_hashes: FxHashMap<DeclExpr, u128>,
+        /// O(1) lookup map of each top-level exported declaration's frozen type.
+        export_types: FxHashMap<DeclExpr, Ty>,
     },
 }
 
