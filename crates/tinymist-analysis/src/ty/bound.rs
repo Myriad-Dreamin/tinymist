@@ -104,13 +104,14 @@ impl Ty {
             }
             match ty {
                 Any | Boolean(_) | If(..) | Builtin(..) | Value(..) => {}
-                Dict(..) | Array(..) | Tuple(..) | Func(..) | Args(..) | Pattern(..) => {}
-                Unary(..) | Binary(..) => {}
+                Dict(..) | WithRecord(..) | Array(..) | Tuple(..) | Func(..) | Args(..)
+                | Pattern(..) => {}
+                Unary(..) | Binary(..) | Neg(..) => {}
                 Param(ty) => {
                     // todo: doc source can be param ty
                     collect(&ty.ty, results);
                 }
-                Union(ty) => {
+                Union(ty) | Inter(ty) => {
                     for ty in ty.iter() {
                         collect(ty, results);
                     }
@@ -202,8 +203,13 @@ impl BoundCheckContext {
         }
 
         match ty {
-            Ty::Union(u) => {
+            Ty::Union(u) | Ty::Inter(u) => {
                 self.tys(u.iter(), pol, checker);
+            }
+            Ty::Neg(_) => {}
+            Ty::WithRecord(ext) => {
+                checker.collect(&Ty::Dict(ext.fields.clone()), pol);
+                self.ty(&ext.base, pol, checker);
             }
             Ty::Let(u) => {
                 self.tys(u.ubs.iter(), pol, checker);

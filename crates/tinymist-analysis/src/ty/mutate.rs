@@ -14,6 +14,21 @@ pub trait TyMutator {
         match ty {
             Value(..) | Any | Boolean(..) | Builtin(..) => None,
             Union(v) => Some(Union(self.mutate_vec(v, pol)?)),
+            Inter(v) => Some(Ty::from_inter(self.mutate_vec(v, pol)?.iter().cloned())),
+            Neg(inner) => Some(Neg(self.mutate(inner, !pol)?.into())),
+            WithRecord(ext) => {
+                let base = self.mutate(&ext.base, pol);
+                let fields = self.mutate_record(&ext.fields, pol);
+                if base.is_none() && fields.is_none() {
+                    None
+                } else {
+                    let base = base.unwrap_or_else(|| ext.base.as_ref().clone());
+                    let fields = fields
+                        .map(Interned::new)
+                        .unwrap_or_else(|| ext.fields.clone());
+                    Some(WithRecord(RecordExtTy::new(base.into(), fields)))
+                }
+            }
             Var(..) | Let(..) => None,
             Array(arr) => Some(Array(self.mutate(arr, pol)?.into())),
             Dict(dict) => Some(Dict(self.mutate_record(dict, pol)?.into())),

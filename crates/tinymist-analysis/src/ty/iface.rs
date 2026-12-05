@@ -319,6 +319,11 @@ impl IfaceCheckDriver<'_> {
                 // self.check_dict_signature(sig, pol, self.checker);
                 self.checker.check(Iface::Dict(sig), &mut self.ctx, pol);
             }
+            Ty::WithRecord(ext) if self.dict_as_iface() => {
+                self.checker
+                    .check(Iface::Dict(&ext.fields), &mut self.ctx, pol);
+                ext.base.bounds(pol, self);
+            }
             Ty::Tuple(sig) if self.array_as_iface() => {
                 // self.check_dict_signature(sig, pol, self.checker);
                 self.checker.check(Iface::Tuple(sig), &mut self.ctx, pol);
@@ -330,7 +335,7 @@ impl IfaceCheckDriver<'_> {
             Ty::Args(..) => {
                 self.checker.check(Iface::Args { at }, &mut self.ctx, pol);
             }
-            Ty::Dict(..) => {
+            Ty::Dict(..) | Ty::WithRecord(..) => {
                 self.checker.check(
                     Iface::Type {
                         val: &Type::of::<typst::foundations::Dict>(),

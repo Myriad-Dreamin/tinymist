@@ -156,6 +156,13 @@ impl TypeDescriber {
             Ty::Union(types) => {
                 self.describe_iter(types);
             }
+            Ty::Inter(_) | Ty::Neg(_) => {
+                let norm = super::dnf::normalize_boolean(ty);
+                if norm != *ty {
+                    return self.describe(&norm);
+                }
+                return "any".into();
+            }
             Ty::Let(bounds) => {
                 self.describe_iter(&bounds.lbs);
                 self.describe_iter(&bounds.ubs);
@@ -163,7 +170,7 @@ impl TypeDescriber {
             Ty::Func(func) => {
                 self.functions.push(func.clone());
             }
-            Ty::Dict(..) => {
+            Ty::Dict(..) | Ty::WithRecord(..) => {
                 return "dictionary".into();
             }
             Ty::Tuple(..) => {

@@ -37,11 +37,12 @@ impl TypeCompletionWorker<'_, '_, '_, '_> {
             Ty::Unary(_) => return None,
             Ty::Binary(_) => return None,
             Ty::If(_) => return None,
-            Ty::Union(u) => {
+            Ty::Union(u) | Ty::Inter(u) => {
                 for info in u.as_ref() {
                     self.type_completion(info, docs);
                 }
             }
+            Ty::Neg(_) => return None,
             Ty::Let(bounds) => {
                 for ut in bounds.ubs.iter() {
                     self.type_completion(ut, docs);
@@ -56,7 +57,7 @@ impl TypeCompletionWorker<'_, '_, '_, '_> {
                 }
                 self.snippet_completion("()", "(${})", "An array.");
             }
-            Ty::Dict(..) => {
+            Ty::Dict(..) | Ty::WithRecord(..) => {
                 if !(self.filter)(infer_type) {
                     return None;
                 }

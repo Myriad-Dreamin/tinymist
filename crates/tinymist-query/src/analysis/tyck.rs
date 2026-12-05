@@ -525,6 +525,20 @@ impl TypeChecker<'_> {
             Ty::Unary(unary) => {
                 Self::collect_signature_input_binders(&unary.lhs, escaped, seen, traversed, binders)
             }
+            Ty::Neg(inner) => {
+                Self::collect_signature_input_binders(inner, escaped, seen, traversed, binders)
+            }
+            Ty::Inter(types) => {
+                for ty in types.iter() {
+                    Self::collect_signature_input_binders(ty, escaped, seen, traversed, binders);
+                }
+            }
+            Ty::WithRecord(ext) => {
+                Self::collect_signature_input_binders(&ext.base, escaped, seen, traversed, binders);
+                for ty in ext.fields.types.iter() {
+                    Self::collect_signature_input_binders(ty, escaped, seen, traversed, binders);
+                }
+            }
             Ty::Binary(binary) => {
                 let [lhs, rhs] = binary.operands();
                 Self::collect_signature_input_binders(lhs, escaped, seen, traversed, binders);
@@ -599,6 +613,18 @@ impl TypeChecker<'_> {
             }
             Ty::Select(select) => Self::collect_input_binders(&select.ty, seen, traversed, binders),
             Ty::Unary(unary) => Self::collect_input_binders(&unary.lhs, seen, traversed, binders),
+            Ty::Neg(inner) => Self::collect_input_binders(inner, seen, traversed, binders),
+            Ty::Inter(types) => {
+                for ty in types.iter() {
+                    Self::collect_input_binders(ty, seen, traversed, binders);
+                }
+            }
+            Ty::WithRecord(ext) => {
+                Self::collect_input_binders(&ext.base, seen, traversed, binders);
+                for ty in ext.fields.types.iter() {
+                    Self::collect_input_binders(ty, seen, traversed, binders);
+                }
+            }
             Ty::Binary(binary) => {
                 let [lhs, rhs] = binary.operands();
                 Self::collect_input_binders(lhs, seen, traversed, binders);
@@ -907,6 +933,18 @@ impl TypeChecker<'_> {
             }
             Ty::Select(sel) => Self::collect_type_vars(&sel.ty, vars, binders),
             Ty::Unary(unary) => Self::collect_type_vars(&unary.lhs, vars, binders),
+            Ty::Neg(inner) => Self::collect_type_vars(inner, vars, binders),
+            Ty::Inter(types) => {
+                for ty in types.iter() {
+                    Self::collect_type_vars(ty, vars, binders);
+                }
+            }
+            Ty::WithRecord(ext) => {
+                Self::collect_type_vars(&ext.base, vars, binders);
+                for ty in ext.fields.types.iter() {
+                    Self::collect_type_vars(ty, vars, binders);
+                }
+            }
             Ty::Binary(binary) => {
                 let [lhs, rhs] = binary.operands();
                 Self::collect_type_vars(lhs, vars, binders);
@@ -1444,6 +1482,12 @@ impl TypeChecker<'_> {
                 }
                 Ty::Select(sel) => stack.push(&sel.ty),
                 Ty::Unary(unary) => stack.push(&unary.lhs),
+                Ty::Neg(inner) => stack.push(inner),
+                Ty::Inter(types) => stack.extend(types.iter()),
+                Ty::WithRecord(ext) => {
+                    stack.push(&ext.base);
+                    stack.extend(ext.fields.types.iter());
+                }
                 Ty::Binary(binary) => {
                     let [lhs, rhs] = binary.operands();
                     stack.push(lhs);
@@ -1535,8 +1579,17 @@ impl TypeChecker<'_> {
                 self.weaken(&v.then);
                 self.weaken(&v.else_);
             }
-            Ty::Union(v) => {
+            Ty::Union(v) | Ty::Inter(v) => {
                 for ty in v.iter() {
+                    self.weaken(ty);
+                }
+            }
+            Ty::Neg(inner) => {
+                self.weaken(inner);
+            }
+            Ty::WithRecord(ext) => {
+                self.weaken(&ext.base);
+                for ty in ext.fields.types.iter() {
                     self.weaken(ty);
                 }
             }
@@ -1937,6 +1990,14 @@ impl Joiner {
             (Ty::If(..), _) => self.definite = Ty::undef(),
             (Ty::Union(types), Ty::Builtin(BuiltinTy::None)) => self.definite = Ty::Union(types),
             (Ty::Union(..), _) => self.definite = Ty::undef(),
+            (Ty::Inter(types), Ty::Builtin(BuiltinTy::None)) => self.definite = Ty::Inter(types),
+            (Ty::Inter(..), _) => self.definite = Ty::undef(),
+            (Ty::Neg(inner), Ty::Builtin(BuiltinTy::None)) => self.definite = Ty::Neg(inner),
+            (Ty::Neg(..), _) => self.definite = Ty::undef(),
+            (Ty::WithRecord(ext), Ty::Builtin(BuiltinTy::None)) => {
+                self.definite = Ty::WithRecord(ext)
+            }
+            (Ty::WithRecord(..), _) => self.definite = Ty::undef(),
             (Ty::Let(bounds), Ty::Builtin(BuiltinTy::None)) => self.definite = Ty::Let(bounds),
             (Ty::Let(..), _) => self.definite = Ty::undef(),
             (Ty::Param(param), Ty::Builtin(BuiltinTy::None)) => self.definite = Ty::Param(param),

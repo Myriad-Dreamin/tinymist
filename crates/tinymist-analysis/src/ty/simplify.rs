@@ -28,8 +28,15 @@ fn collect_input_type_vars(ty: &Ty, vars: &mut FxHashSet<DeclExpr>, traversed: &
         }
         Ty::Func(_) | Ty::With(_) => {}
         Ty::Param(param) => collect_input_type_vars(&param.ty, vars, traversed),
-        Ty::Union(types) | Ty::Tuple(types) => {
+        Ty::Union(types) | Ty::Inter(types) | Ty::Tuple(types) => {
             for ty in types.iter() {
+                collect_input_type_vars(ty, vars, traversed);
+            }
+        }
+        Ty::Neg(inner) => collect_input_type_vars(inner, vars, traversed),
+        Ty::WithRecord(ext) => {
+            collect_input_type_vars(&ext.base, vars, traversed);
+            for ty in ext.fields.types.iter() {
                 collect_input_type_vars(ty, vars, traversed);
             }
         }
@@ -232,8 +239,15 @@ impl TypeSimplifier<'_, '_> {
                 self.analyze(&if_expr.then, pol, signature_binders);
                 self.analyze(&if_expr.else_, pol, signature_binders);
             }
-            Ty::Union(types) => {
+            Ty::Union(types) | Ty::Inter(types) => {
                 for ty in types.iter() {
+                    self.analyze(ty, pol, signature_binders);
+                }
+            }
+            Ty::Neg(inner) => self.analyze(inner, !pol, signature_binders),
+            Ty::WithRecord(ext) => {
+                self.analyze(&ext.base, pol, signature_binders);
+                for ty in ext.fields.types.iter() {
                     self.analyze(ty, pol, signature_binders);
                 }
             }
@@ -316,6 +330,16 @@ impl TypeSimplifier<'_, '_> {
 
                 Ty::Dict(mutated.into())
             }
+            Ty::WithRecord(ext) => {
+                let base = self.transform(&ext.base, pol, signature_binders);
+                let mut mutated = ext.fields.as_ref().clone();
+                mutated.types = self.transform_seq(&mutated.types, pol, signature_binders);
+                let fields = Interned::new(mutated);
+                match base {
+                    Ty::Dict(rec) => Ty::Dict(rec.merge_override(&fields)),
+                    other => Ty::WithRecord(RecordExtTy::new(other.into(), fields)),
+                }
+            }
             Ty::Tuple(tup) => self.transform_tuple(tup, pol, signature_binders),
             Ty::Array(arr) => Ty::Array(self.transform(arr, pol, signature_binders).into()),
             Ty::With(with) => {
@@ -349,6 +373,18 @@ impl TypeSimplifier<'_, '_> {
                 let seq_no_any = seq.filter(|ty| !matches!(ty, Ty::Any));
                 let seq = seq_no_any.collect::<Vec<_>>();
                 Ty::from_types(seq.into_iter())
+            }
+            Ty::Inter(types) => {
+                let seq: Vec<Ty> = types
+                    .iter()
+                    .map(|ty| self.transform(ty, pol, signature_binders))
+                    .collect();
+                let raw = Ty::from_inter(seq);
+                super::dnf::normalize_boolean(&raw)
+            }
+            Ty::Neg(inner) => {
+                let inner = self.transform(inner, !pol, signature_binders);
+                super::dnf::normalize_boolean(&Ty::Neg(inner.into()))
             }
             Ty::Param(param) => {
                 let mut param = param.as_ref().clone();
