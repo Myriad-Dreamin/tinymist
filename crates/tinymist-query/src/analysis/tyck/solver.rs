@@ -22,6 +22,8 @@ pub(crate) const SOLVER_FRESH_ID_BASE: u64 = 1u64 << 60;
 pub(crate) struct SolverBudget {
     /// Maximum number of `constrain` invocations per file.
     pub max_constrain_steps: usize,
+    /// Maximum recursion depth for nested `constrain_ml` calls.
+    pub max_constrain_depth: usize,
     /// Maximum number of lower or upper bounds stored on a single type variable.
     pub max_var_bounds: usize,
     /// Maximum recursive nesting depth for `freshen_above`.
@@ -33,6 +35,7 @@ impl Default for SolverBudget {
     fn default() -> Self {
         Self {
             max_constrain_steps: 25_000,
+            max_constrain_depth: 64,
             max_var_bounds: 32,
             max_freshen_depth: 4,
         }
@@ -60,6 +63,8 @@ pub(crate) struct SolverState {
     pub active_instantiations: Vec<DeclExpr>,
     /// Number of `constrain` steps executed so far in this file.
     pub constrain_steps: usize,
+    /// Current recursion depth of `constrain_ml`.
+    pub constrain_depth: usize,
     /// Configured safety budgets.
     pub budget: SolverBudget,
 }
@@ -100,6 +105,33 @@ impl TypeChecker<'_> {
     /// biunification transitive closure, level extrusion, boolean connectives,
     /// coinductive caching, and orthogonal `ValueHints` propagation.
     pub(crate) fn constrain_ml(&mut self, lhs: &Ty, rhs: &Ty) {
+        if lhs == rhs {
+            return;
+        }
+        // Bottom (`Never`/`Undef`) on LHS or Top (`Any`/`Undef`) on RHS are trivially satisfied.
+        if matches!(lhs, Ty::Builtin(BuiltinTy::Never | BuiltinTy::Undef))
+            || matches!(rhs, Ty::Any | Ty::Builtin(BuiltinTy::Undef))
+        {
+            return;
+        }
+
+        // Enforce per-file step/depth budgets and coinductive equirecursive cache.
+        if self.solver.constrain_steps >= self.solver.budget.max_constrain_steps
+            || self.solver.constrain_depth >= self.solver.budget.max_constrain_depth
+        {
+            return;
+        }
+        let skip_seen = matches!((lhs, rhs), (Ty::Value(_), Ty::Var(_)));
+        if !skip_seen && !self.solver.seen.insert((lhs.clone(), rhs.clone())) {
+            return;
+        }
+        self.solver.constrain_steps += 1;
+        self.solver.constrain_depth += 1;
+        self.constrain_ml_inner(lhs, rhs);
+        self.solver.constrain_depth -= 1;
+    }
+
+    fn constrain_ml_inner(&mut self, lhs: &Ty, rhs: &Ty) {
         static FLOW_STROKE_DICT_TYPE: LazyLock<Ty> =
             LazyLock::new(|| Ty::Dict(FLOW_STROKE_DICT.clone()));
         static FLOW_MARGIN_DICT_TYPE: LazyLock<Ty> =
@@ -123,26 +155,6 @@ impl TypeChecker<'_> {
                 _ => None,
             }
         }
-
-        if lhs == rhs {
-            return;
-        }
-        // Bottom (`Never`/`Undef`) on LHS or Top (`Any`/`Undef`) on RHS are trivially satisfied.
-        if matches!(lhs, Ty::Builtin(BuiltinTy::Never | BuiltinTy::Undef))
-            || matches!(rhs, Ty::Any | Ty::Builtin(BuiltinTy::Undef))
-        {
-            return;
-        }
-
-        // Enforce per-file budget and coinductive equirecursive cache.
-        if self.solver.constrain_steps >= self.solver.budget.max_constrain_steps {
-            return;
-        }
-        let skip_seen = matches!((lhs, rhs), (Ty::Value(_), Ty::Var(_)));
-        if !skip_seen && !self.solver.seen.insert((lhs.clone(), rhs.clone())) {
-            return;
-        }
-        self.solver.constrain_steps += 1;
 
         match (lhs, rhs) {
             // 1. Variable-to-variable biunification (bidirectional + transitive closure)
@@ -186,8 +198,10 @@ impl TypeChecker<'_> {
 
             // 8. Field selection back-propagation
             (Ty::Select(sel), rhs) => {
-                let dict = Ty::Dict(RecordTy::new(vec![(sel.select.clone(), rhs.clone())]));
-                self.constrain_ml(sel.ty.as_ref(), &dict);
+                if !Self::ty_depth_exceeds(rhs, 6) {
+                    let dict = Ty::Dict(RecordTy::new(vec![(sel.select.clone(), rhs.clone())]));
+                    self.constrain_ml(sel.ty.as_ref(), &dict);
+                }
             }
 
             // 7. MLstruct Boolean connectives: Union, Inter, Neg
@@ -497,6 +511,31 @@ impl TypeChecker<'_> {
                 b.lbs.iter().any(|t| Self::ty_depth_exceeds(t, next))
                     || b.ubs.iter().any(|t| Self::ty_depth_exceeds(t, next))
             }
+            Ty::Dict(rec) => rec.types.iter().any(|t| Self::ty_depth_exceeds(t, next)),
+            Ty::WithRecord(ext) => {
+                Self::ty_depth_exceeds(&ext.base, next)
+                    || ext
+                        .fields
+                        .types
+                        .iter()
+                        .any(|t| Self::ty_depth_exceeds(t, next))
+            }
+            Ty::Func(sig) | Ty::Args(sig) | Ty::Pattern(sig) => {
+                sig.inputs.iter().any(|t| Self::ty_depth_exceeds(t, next))
+                    || sig
+                        .body
+                        .as_ref()
+                        .is_some_and(|b| Self::ty_depth_exceeds(b, next))
+            }
+            Ty::With(with) => {
+                Self::ty_depth_exceeds(&with.sig, next)
+                    || with
+                        .with
+                        .inputs
+                        .iter()
+                        .any(|t| Self::ty_depth_exceeds(t, next))
+            }
+            Ty::Param(p) => Self::ty_depth_exceeds(&p.ty, next),
             Ty::Array(e) | Ty::Neg(e) => Self::ty_depth_exceeds(e, next),
             Ty::Unary(u) => Self::ty_depth_exceeds(&u.lhs, next),
             Ty::Select(sel) => Self::ty_depth_exceeds(&sel.ty, next),
@@ -527,14 +566,12 @@ impl TypeChecker<'_> {
             if let Ty::Value(ins) = &rhs {
                 wb.hints.neg.join_one_mut(ins.clone());
             }
-            let already = wb.ubs.contains(&rhs);
-            if !already && wb.ubs.size() < max_bounds {
+            let inserted = !wb.ubs.contains(&rhs) && wb.ubs.size() < max_bounds;
+            if inserted {
                 wb.ubs.insert_mut(rhs.clone());
-            }
-            if already {
-                Vec::new()
-            } else {
                 wb.lbs.iter().cloned().collect()
+            } else {
+                Vec::new()
             }
         };
         self.record_input_upper_bound(&v.def, rhs.clone());
@@ -577,14 +614,12 @@ impl TypeChecker<'_> {
             if let Some(ins) = pos_hint {
                 wb.hints.pos.join_one_mut(ins);
             }
-            let already = wb.lbs.contains(&bound);
-            if !already && wb.lbs.size() < max_bounds {
+            let inserted = !wb.lbs.contains(&bound) && wb.lbs.size() < max_bounds;
+            let ubs = if inserted {
                 wb.lbs.insert_mut(bound.clone());
-            }
-            let ubs = if already {
-                Vec::new()
-            } else {
                 wb.ubs.iter().cloned().collect()
+            } else {
+                Vec::new()
             };
             (bound, ubs)
         };
