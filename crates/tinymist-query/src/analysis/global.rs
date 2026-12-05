@@ -178,6 +178,13 @@ impl Analysis {
 
     /// Heavy-document compilation threshold in microseconds (`15 ms`).
     pub const HEAVY_DOC_THRESHOLD_US: u64 = 15_000;
+    /// Heavy-trace threshold in microseconds (`15 ms` in production; `500 ms`
+    /// in unoptimized debug tests so synthetic tiny fixtures never trip it).
+    #[cfg(not(test))]
+    pub const HEAVY_TRACE_THRESHOLD_US: u64 = 15_000;
+    /// Heavy-trace threshold in debug tests.
+    #[cfg(test)]
+    pub const HEAVY_TRACE_THRESHOLD_US: u64 = 500_000;
 
     /// Records a main compilation duration sample into the exponential moving
     /// average (`alpha = 0.25`) used for cost-aware LSP trace gating.
@@ -201,11 +208,30 @@ impl Analysis {
         self.caches.compile_ema_us.load(Ordering::Relaxed) as f64 / 1000.0
     }
 
-    /// Returns `true` when the active project's compilation EMA meets or
-    /// exceeds the heavy-document threshold (`>= 15 ms`), triggering
-    /// zero-sync-trace static-first LSP hot paths.
+    /// Records a synchronous `typst::trace` (`analyze_expr` / `tooltip`) duration
+    /// into the trace EMA so documents whose traces are expensive stay fast even
+    /// when `main_compile` is cached or aborted early by syntax errors.
+    pub fn record_trace_duration(&self, elapsed: std::time::Duration) {
+        let sample_us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+        let _ = self.caches.trace_ema_us.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |prev| {
+                if prev == 0 {
+                    Some(sample_us)
+                } else {
+                    Some((prev.saturating_mul(3).saturating_add(sample_us)) / 4)
+                }
+            },
+        );
+    }
+
+    /// Returns `true` when either the active project's compilation EMA or its
+    /// runtime trace EMA meets or exceeds the heavy-document threshold
+    /// (`>= 15 ms`), triggering zero-sync-trace static-first LSP hot paths.
     pub fn is_heavy_document(&self) -> bool {
         self.caches.compile_ema_us.load(Ordering::Relaxed) >= Self::HEAVY_DOC_THRESHOLD_US
+            || self.caches.trace_ema_us.load(Ordering::Relaxed) >= Self::HEAVY_TRACE_THRESHOLD_US
     }
 
     /// Updates the stale-while-revalidate `IntrospectorFacts` snapshot off the
@@ -237,6 +263,7 @@ impl Analysis {
         self.caches.callee_witnesses.clear();
         *self.caches.introspector_facts.lock() = None;
         self.caches.compile_ema_us.store(0, Ordering::Relaxed);
+        self.caches.trace_ema_us.store(0, Ordering::Relaxed);
         self.caches.terms.clear();
         *self.local_packages.lock() = OnceLock::default();
         self.tokens_caches.lock().clear();
@@ -398,6 +425,7 @@ impl DerefMut for LocalContext {
 
 impl LocalContext {
     /// Set list of packages for LSP-based completion.
+    /// Heavy-trace threshold in debug tests.
     #[cfg(test)]
     pub fn test_package_list(&mut self, f: impl FnOnce() -> Vec<PackageIndexEntry> + Clone) {
         self.world().registry.test_package_list(f.clone());
@@ -408,12 +436,14 @@ impl LocalContext {
     }
 
     /// Set the files for LSP-based completion.
+    /// Heavy-trace threshold in debug tests.
     #[cfg(test)]
     pub fn test_completion_files(&mut self, f: impl FnOnce() -> Vec<TypstFileId>) {
         self.caches.completion_files.get_or_init(f);
     }
 
     /// Set the files for analysis.
+    /// Heavy-trace threshold in debug tests.
     #[cfg(test)]
     pub fn test_files(&mut self, f: impl FnOnce() -> Vec<TypstFileId>) {
         self.caches.root_files.get_or_init(f);
@@ -1719,7 +1749,12 @@ impl SharedContext {
     /// Try to load a module from the current source file.
     pub fn analyze_expr(&self, source: &SyntaxNode) -> EcoVec<(Value, Option<Styles>)> {
         let token = &self.analysis.workers.expression;
-        token.enter(|| analyze_expr_(self.world(), source))
+        let t0 = std::time::Instant::now();
+        let res = token.enter(|| analyze_expr_(self.world(), source));
+        if !typst_shim::is_syntax_only() {
+            self.analysis.record_trace_duration(t0.elapsed());
+        }
+        res
     }
 
     /// Get bib info of a source file.
@@ -1737,7 +1772,12 @@ impl SharedContext {
     /// only generated when the document is available.
     pub fn tooltip(&self, source: &Source, cursor: usize) -> Option<Tooltip> {
         let token = &self.analysis.workers.tooltip;
-        token.enter(|| tooltip_(self.world(), source, cursor))
+        let t0 = std::time::Instant::now();
+        let res = token.enter(|| tooltip_(self.world(), source, cursor));
+        if !typst_shim::is_syntax_only() {
+            self.analysis.record_trace_duration(t0.elapsed());
+        }
+        res
     }
 
     /// Get the manifest of a package by file id.
@@ -2141,6 +2181,8 @@ pub struct AnalysisGlobalCaches {
     pub(crate) introspector_facts: Arc<Mutex<Option<(usize, Arc<IntrospectorFacts>)>>>,
     /// Exponential moving average of main compilation duration in microseconds.
     pub(crate) compile_ema_us: Arc<AtomicU64>,
+    /// Exponential moving average of `typst::trace` duration in microseconds.
+    pub(crate) trace_ema_us: Arc<AtomicU64>,
 }
 
 /// A local (lsp request spanned) cache for all level of analysis results of a

@@ -689,12 +689,8 @@ impl CompileHandler<LspCompilerFeat, ProjectInsStateExt> for CompileHandlerImpl 
             *n_rev = revision;
         }
 
-        match &rep.status {
-            tinymist_project::CompileStatusEnum::CompileSuccess(res)
-            | tinymist_project::CompileStatusEnum::CompileError(res) => {
-                self.analysis.record_compile_duration(res.elapsed);
-            }
-            _ => {}
+        if let tinymist_project::CompileStatusEnum::CompileSuccess(res) = &rep.status {
+            self.analysis.record_compile_duration(res.elapsed);
         }
 
         if matches!(rep.status, tinymist_project::CompileStatusEnum::Suspend) {
