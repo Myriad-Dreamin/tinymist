@@ -4,7 +4,9 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+use parking_lot::Mutex;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use typst::syntax::Span;
@@ -48,30 +50,29 @@ pub enum ScopeDep {
 /// Output specific to either a [`ScopeId::Func`] or a [`ScopeId::File`].
 #[derive(Debug, Clone)]
 pub enum ScopeTypeResult {
-    /// Output of checking a named function scope: its raw signature, its
-    /// compact canonical [`PolyScheme`], and its span-free 128-bit interface
-    /// fingerprint for early-cutoff.
+    /// Output of checking a named function scope: its raw signature and a
+    /// lazily constructed compact canonical [`PolyScheme`] + 128-bit hash.
     Func {
         /// Function signature type (possibly wrapped in `Ty::With` for defaults).
         sig: Ty,
-        /// Compact polymorphic type scheme (`forall vars . body`).
-        scheme: Arc<PolyScheme>,
-        /// Span-free 128-bit structural fingerprint of `scheme`.
-        scheme_hash: u128,
+        /// Lazily built `(PolyScheme, scheme_hash)` — never computed for
+        /// uncalled functions in cold single-revision runs.
+        lazy_scheme: Arc<OnceLock<(Arc<PolyScheme>, u128)>>,
     },
     /// Output of checking a top-level file scope: sequential `let` exports in
-    /// exact source order, final named module exports, and span-free per-decl
-    /// hashes for early-cutoff.
+    /// exact source order, final named module exports, and lazy per-decl frozen
+    /// types and hashes for early-cutoff.
     File {
         /// Top-level bindings exported sequentially in source order
         /// (distinguishing shadowed declarations by `DeclExpr`).
         seq_exports: Vec<(DeclExpr, Ty)>,
         /// Final exported module interface keyed by symbol name.
         named_exports: FxHashMap<StrRef, Ty>,
-        /// Span-free 128-bit hash of each exported declaration's frozen type.
-        export_hashes: FxHashMap<DeclExpr, u128>,
+        /// Span-free 128-bit hash of each exported declaration's frozen type
+        /// (populated eagerly for captured bindings, lazily for uncaptured ones).
+        export_hashes: Arc<Mutex<FxHashMap<DeclExpr, u128>>>,
         /// O(1) lookup map of each top-level exported declaration's frozen type.
-        export_types: FxHashMap<DeclExpr, Ty>,
+        export_types: Arc<Mutex<FxHashMap<DeclExpr, Ty>>>,
     },
 }
 
@@ -115,14 +116,32 @@ impl ScopeTypeInfo {
             .map(|types| Ty::from_types(types.into_iter()))
     }
 
-    /// Returns the immutable [`PolyScheme`] if this is a `FuncScope`.
-    pub fn func_scheme(&self) -> Option<(&Arc<PolyScheme>, u128)> {
+    /// Lazily builds and returns the immutable [`PolyScheme`] and its 128-bit
+    /// fingerprint if this is a `FuncScope`.
+    pub fn func_scheme(&self) -> Option<(Arc<PolyScheme>, u128)> {
         match &self.result {
-            ScopeTypeResult::Func {
-                scheme,
-                scheme_hash,
-                ..
-            } => Some((scheme, *scheme_hash)),
+            ScopeTypeResult::Func { sig, lazy_scheme } => {
+                let (scheme, hash) = lazy_scheme.get_or_init(|| {
+                    let built = Arc::new(PolyScheme::build_with_fallback(
+                        &self.local_vars,
+                        &self.external_vars,
+                        sig,
+                    ));
+                    let hash = built.fingerprint();
+                    (built, hash)
+                });
+                Some((scheme.clone(), *hash))
+            }
+            ScopeTypeResult::File { .. } => None,
+        }
+    }
+
+    /// Returns an already-built [`PolyScheme`] without triggering lazy
+    /// construction (for forwarding into compatibility `TypeInfo` only when a
+    /// callee was actually invoked).
+    pub fn cached_func_scheme(&self) -> Option<Arc<PolyScheme>> {
+        match &self.result {
+            ScopeTypeResult::Func { lazy_scheme, .. } => lazy_scheme.get().map(|(s, _)| s.clone()),
             ScopeTypeResult::File { .. } => None,
         }
     }
@@ -130,18 +149,19 @@ impl ScopeTypeInfo {
     /// Returns the interface fingerprint for early-cutoff comparison.
     pub fn interface_hash(&self) -> u128 {
         match &self.result {
-            ScopeTypeResult::Func { scheme_hash, .. } => *scheme_hash,
+            ScopeTypeResult::Func { .. } => self.func_scheme().map(|(_, h)| h).unwrap_or(0),
             ScopeTypeResult::File {
                 seq_exports,
                 export_hashes,
                 ..
             } => {
+                let hashes = export_hashes.lock();
                 let mut h = TyFingerprinter::new();
                 h.write_tag(0xF11E);
                 h.write_u32(seq_exports.len() as u32);
                 for (decl, _) in seq_exports {
                     h.write_str(decl.name());
-                    h.write_u128(export_hashes.get(decl).copied().unwrap_or(0));
+                    h.write_u128(hashes.get(decl).copied().unwrap_or(0));
                 }
                 h.finish()
             }

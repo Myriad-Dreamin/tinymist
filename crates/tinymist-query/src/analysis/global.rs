@@ -1152,19 +1152,17 @@ impl SharedContext {
                 continue;
             }
 
+            let mut checked = FxHashMap::default();
+            for &fid in component.members.iter().rev() {
+                let ei = exprs
+                    .get(&fid)
+                    .unwrap_or_else(|| panic!("component expression batch is missing {fid:?}"));
+                let info = type_check_file_incremental(self.clone(), ei);
+                checked.insert(fid, info);
+            }
             let result = component
                 .type_check
-                .get_or_init(|| {
-                    let mut checked = FxHashMap::default();
-                    for &fid in component.members.iter().rev() {
-                        let ei = exprs.get(&fid).unwrap_or_else(|| {
-                            panic!("component expression batch is missing {fid:?}")
-                        });
-                        let info = type_check_file_incremental(self.clone(), ei);
-                        checked.insert(fid, info);
-                    }
-                    Arc::new(checked)
-                })
+                .get_or_init(|| Arc::new(checked))
                 .clone();
 
             if !component.is_current() {

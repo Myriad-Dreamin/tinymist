@@ -6,7 +6,7 @@ use std::cmp::Reverse;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use typst::syntax::{Source, Span, SyntaxKind};
@@ -65,9 +65,6 @@ pub enum FileScopeItem {
         decl: DeclExpr,
         /// Independent function scope identifier.
         scope_id: ScopeId,
-        /// Position-independent structural fingerprint of the function body
-        /// and its docstring annotations.
-        body_fingerprint: u128,
     },
     /// Any other top-level statement (`#let x = ...`, `#import ...`, `#set`,
     /// `#show`, or bare expression), evaluated sequentially by the file scope.
@@ -76,8 +73,6 @@ pub enum FileScopeItem {
         expr: Expr,
         /// Top-level declarations introduced by this statement (in order).
         bound_decls: Vec<DeclExpr>,
-        /// Position-independent structural fingerprint of this statement.
-        fingerprint: u128,
     },
 }
 
@@ -100,8 +95,8 @@ pub struct ScopeBody {
     /// Direct callee declarations invoked inside this scope, deduplicated and
     /// sorted deterministically.
     pub callees: Vec<DeclExpr>,
-    /// Position-independent structural fingerprint of this scope.
-    pub body_fingerprint: u128,
+    /// Lazily computed position-independent structural fingerprint of this scope.
+    body_fingerprint: OnceLock<u128>,
 }
 
 /// Per-file scope index attached to [`crate::syntax::ExprInfoRepr`].
@@ -122,6 +117,10 @@ pub struct ScopeIndex {
     pub decl_ordinals: FxHashMap<DeclExpr, (Interned<str>, u32)>,
     /// Reverse lookup from span-free `(name, ordinal)` to current-revision `DeclExpr`.
     pub ordinal_to_decl: FxHashMap<(Interned<str>, u32), DeclExpr>,
+    /// Subset of top-level `FileScope` declarations that are actually captured
+    /// by at least one same-file `FuncScope` (need immediate sequential prefix
+    /// freezing during `FileScope` execution).
+    pub captured_file_decls: FxHashSet<DeclExpr>,
 }
 
 impl ScopeIndex {
@@ -181,8 +180,8 @@ impl ScopeIndex {
         let mut file_captures_set: FxHashSet<DeclExpr> = FxHashSet::default();
         let mut file_callees_set: FxHashSet<DeclExpr> = FxHashSet::default();
         let mut file_local_decls: FxHashSet<DeclExpr> = top_decl_ordinals.keys().cloned().collect();
-        let mut file_hasher = FingerprintHasher::new();
-        file_hasher.write_tag(0xF11E);
+        let mut captured_file_decls: FxHashSet<DeclExpr> = FxHashSet::default();
+        let _ = docstrings;
 
         for item in top_exprs {
             match item {
@@ -205,17 +204,17 @@ impl ScopeIndex {
                     let mut callees_set = FxHashSet::default();
                     collect_refs_in_func(func, &local_decls, &mut captures_set, &mut callees_set);
 
+                    for c in &captures_set {
+                        if decl_to_scope.get(c) == Some(&file_scope_id) {
+                            captured_file_decls.insert(c.clone());
+                        }
+                    }
+
                     let mut captures: Vec<DeclExpr> = captures_set.into_iter().collect();
                     captures.sort();
                     let mut callees: Vec<DeclExpr> = callees_set.into_iter().collect();
                     callees.sort();
 
-                    let body_fingerprint = fingerprint_func_scope(
-                        fid,
-                        func,
-                        docstrings.get(&func.decl).map(|d| d.as_ref()),
-                        &top_decl_ordinals,
-                    );
                     let range = func_byte_range(source, func);
                     if let Some(r) = range.clone() {
                         func_ranges.push((r, scope_id.clone()));
@@ -231,22 +230,13 @@ impl ScopeIndex {
                             range,
                             captures,
                             callees,
-                            body_fingerprint,
+                            body_fingerprint: OnceLock::new(),
                         }),
                     );
 
-                    // Record ONLY the function stub (not its body) in the file
-                    // scope's fingerprint so editing a function body never
-                    // changes the enclosing FileScope's own fingerprint.
-                    file_hasher.write_tag(0xF001);
-                    if let ScopeId::Func(ref k) = scope_id {
-                        file_hasher.write_str(&k.name);
-                        file_hasher.write_u32(k.ordinal);
-                    }
                     file_items.push(FileScopeItem::Func {
                         decl: func.decl.clone(),
                         scope_id,
-                        body_fingerprint,
                     });
                 }
                 other => {
@@ -270,14 +260,9 @@ impl ScopeIndex {
                         &mut file_callees_set,
                     );
 
-                    let fp = fingerprint_stmt(fid, other, docstrings, &top_decl_ordinals);
-                    file_hasher.write_tag(0x57A7);
-                    file_hasher.write_u128(fp);
-
                     file_items.push(FileScopeItem::Stmt {
                         expr: other.clone(),
                         bound_decls,
-                        fingerprint: fp,
                     });
                 }
             }
@@ -300,7 +285,7 @@ impl ScopeIndex {
                 range: Some(0..source.text().len()),
                 captures: file_captures,
                 callees: file_callees,
-                body_fingerprint: file_hasher.finish(),
+                body_fingerprint: OnceLock::new(),
             }),
         );
 
@@ -316,6 +301,7 @@ impl ScopeIndex {
             func_ranges,
             decl_ordinals: top_decl_ordinals,
             ordinal_to_decl,
+            captured_file_decls,
         }
     }
 
@@ -338,6 +324,55 @@ impl ScopeIndex {
         }
         best.map(|(_, sid)| sid.clone())
             .unwrap_or(ScopeId::File(fid))
+    }
+
+    /// Lazily computes and caches the span-free 128-bit structural body
+    /// fingerprint of `scope_id` (deferred out of `expr_stage` so cold runs and
+    /// untouched sibling functions never pay AST hashing cost).
+    pub fn scope_fingerprint(
+        &self,
+        fid: TypstFileId,
+        scope_id: &ScopeId,
+        docstrings: &FxHashMap<DeclExpr, Arc<DocString>>,
+    ) -> u128 {
+        let Some(body) = self.scopes.get(scope_id) else {
+            return 0;
+        };
+        *body.body_fingerprint.get_or_init(|| match scope_id {
+            ScopeId::Func(_) => {
+                if let Some(func) = &body.func {
+                    fingerprint_func_scope(
+                        fid,
+                        func,
+                        docstrings.get(&func.decl).map(|d| d.as_ref()),
+                        &self.decl_ordinals,
+                    )
+                } else {
+                    0
+                }
+            }
+            ScopeId::File(_) => {
+                let mut file_hasher = FingerprintHasher::new();
+                file_hasher.write_tag(0xF11E);
+                for item in &self.file_items {
+                    match item {
+                        FileScopeItem::Func { scope_id, .. } => {
+                            file_hasher.write_tag(0xF001);
+                            if let ScopeId::Func(k) = scope_id {
+                                file_hasher.write_str(&k.name);
+                                file_hasher.write_u32(k.ordinal);
+                            }
+                        }
+                        FileScopeItem::Stmt { expr, .. } => {
+                            let fp = fingerprint_stmt(fid, expr, docstrings, &self.decl_ordinals);
+                            file_hasher.write_tag(0x57A7);
+                            file_hasher.write_u128(fp);
+                        }
+                    }
+                }
+                file_hasher.finish()
+            }
+        })
     }
 
     /// Returns the innermost scope containing `span` in `source`.

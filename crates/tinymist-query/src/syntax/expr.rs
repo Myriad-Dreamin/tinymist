@@ -1540,9 +1540,21 @@ mod tests {
                         ScopeId::File(fid)
                     );
 
-                    fp_alpha.lock().push(alpha.body_fingerprint);
-                    fp_beta.lock().push(beta.body_fingerprint);
-                    fp_file.lock().push(file.body_fingerprint);
+                    fp_alpha.lock().push(ei.scope_index.scope_fingerprint(
+                        ei.fid,
+                        &alpha.scope_id,
+                        &ei.docstrings,
+                    ));
+                    fp_beta.lock().push(ei.scope_index.scope_fingerprint(
+                        ei.fid,
+                        &beta.scope_id,
+                        &ei.docstrings,
+                    ));
+                    fp_file.lock().push(ei.scope_index.scope_fingerprint(
+                        ei.fid,
+                        &file.scope_id,
+                        &ei.docstrings,
+                    ));
                 });
             });
         }

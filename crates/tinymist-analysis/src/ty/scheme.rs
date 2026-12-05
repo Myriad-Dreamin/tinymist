@@ -59,7 +59,26 @@ impl PolyScheme {
     /// `vars`, applying MLscript polar variable analysis, Tarjan SCC
     /// coalescing, and single-polarity variable elimination.
     pub fn build(vars: &FxHashMap<DeclExpr, TypeVarBounds>, root: &Ty) -> Self {
-        let mut builder = SchemeBuilder::new(vars);
+        Self::build_inner(vars, None, root)
+    }
+
+    /// Builds a compact [`PolyScheme`] reading primary `vars` with read-only
+    /// `fallback` vars (zero HashMap cloning for per-scope lazy schemes).
+    pub fn build_with_fallback(
+        vars: &FxHashMap<DeclExpr, TypeVarBounds>,
+        fallback: &FxHashMap<DeclExpr, TypeVarBounds>,
+        root: &Ty,
+    ) -> Self {
+        let fb = (!fallback.is_empty()).then_some(fallback);
+        Self::build_inner(vars, fb, root)
+    }
+
+    fn build_inner(
+        vars: &FxHashMap<DeclExpr, TypeVarBounds>,
+        fallback: Option<&FxHashMap<DeclExpr, TypeVarBounds>>,
+        root: &Ty,
+    ) -> Self {
+        let mut builder = SchemeBuilder::new(vars, fallback);
         builder.analyze(root, true, true);
         builder.compute_sccs();
         let body = builder.rebuild(root, true);
@@ -85,6 +104,7 @@ impl PolyScheme {
 
 struct SchemeBuilder<'a> {
     vars: &'a FxHashMap<DeclExpr, TypeVarBounds>,
+    fallback: Option<&'a FxHashMap<DeclExpr, TypeVarBounds>>,
 
     /// Reachable variables visited in positive (`pol = true`) polarity.
     pos_vars: FxHashSet<DeclExpr>,
@@ -131,9 +151,13 @@ struct SchemeBuilder<'a> {
 impl<'a> SchemeBuilder<'a> {
     const MAX_REBUILD_DEPTH: usize = 64;
 
-    fn new(vars: &'a FxHashMap<DeclExpr, TypeVarBounds>) -> Self {
+    fn new(
+        vars: &'a FxHashMap<DeclExpr, TypeVarBounds>,
+        fallback: Option<&'a FxHashMap<DeclExpr, TypeVarBounds>>,
+    ) -> Self {
         Self {
             vars,
+            fallback,
             pos_vars: FxHashSet::default(),
             neg_vars: FxHashSet::default(),
             direct_pos: FxHashSet::default(),
@@ -155,6 +179,18 @@ impl<'a> SchemeBuilder<'a> {
             rebuilt_nodes: FxHashMap::default(),
             cycle_hits: 0,
         }
+    }
+
+    #[inline]
+    fn var_get(&self, def: &DeclExpr) -> Option<&'a TypeVarBounds> {
+        self.vars
+            .get(def)
+            .or_else(|| self.fallback.and_then(|fb| fb.get(def)))
+    }
+
+    #[inline]
+    fn var_contains(&self, def: &DeclExpr) -> bool {
+        self.vars.contains_key(def) || self.fallback.is_some_and(|fb| fb.contains_key(def))
     }
 
     fn take_budget(&mut self) -> bool {
@@ -186,7 +222,7 @@ impl<'a> SchemeBuilder<'a> {
     fn analyze(&mut self, ty: &Ty, pol: bool, is_direct: bool) {
         if is_direct
             && let Ty::Var(v) = ty
-            && self.vars.contains_key(&v.def)
+            && self.var_contains(&v.def)
         {
             if pol {
                 self.direct_pos.insert(v.def.clone());
@@ -214,7 +250,7 @@ impl<'a> SchemeBuilder<'a> {
 
         match ty {
             Ty::Var(v) => {
-                let Some(entry) = self.vars.get(&v.def) else {
+                let Some(entry) = self.var_get(&v.def) else {
                     return;
                 };
                 self.record_var(&v.def);
@@ -238,7 +274,7 @@ impl<'a> SchemeBuilder<'a> {
                 if pol {
                     for lb in &lbs {
                         if let Ty::Var(u) = lb
-                            && self.vars.contains_key(&u.def)
+                            && self.var_contains(&u.def)
                         {
                             self.record_var(&u.def);
                             self.record_edge(&u.def, &v.def);
@@ -248,7 +284,7 @@ impl<'a> SchemeBuilder<'a> {
                 } else {
                     for ub in &ubs {
                         if let Ty::Var(w) = ub
-                            && self.vars.contains_key(&w.def)
+                            && self.var_contains(&w.def)
                         {
                             self.record_var(&w.def);
                             self.record_edge(&v.def, &w.def);
@@ -437,11 +473,11 @@ impl<'a> SchemeBuilder<'a> {
                     let mut single_ub: Option<DeclExpr> = None;
                     let mut ok = true;
                     for m in &members {
-                        if let Some(entry) = self.vars.get(m) {
+                        if let Some(entry) = self.var_get(m) {
                             let b = entry.bounds.bounds().read();
                             for ub in b.ubs.iter() {
                                 match ub {
-                                    Ty::Var(w) if self.vars.contains_key(&w.def) => {
+                                    Ty::Var(w) if self.var_contains(&w.def) => {
                                         let w_rep = self.rep_of(&w.def);
                                         if w_rep == rep {
                                             continue;
@@ -470,11 +506,11 @@ impl<'a> SchemeBuilder<'a> {
                     let mut single_lb: Option<DeclExpr> = None;
                     let mut ok = true;
                     for m in &members {
-                        if let Some(entry) = self.vars.get(m) {
+                        if let Some(entry) = self.var_get(m) {
                             let b = entry.bounds.bounds().read();
                             for lb in b.lbs.iter() {
                                 match lb {
-                                    Ty::Var(u) if self.vars.contains_key(&u.def) => {
+                                    Ty::Var(u) if self.var_contains(&u.def) => {
                                         let u_rep = self.rep_of(&u.def);
                                         if u_rep == rep {
                                             continue;
@@ -546,7 +582,7 @@ impl<'a> SchemeBuilder<'a> {
         if self.rep_neg.contains(rep)
             && let Some(members) = self.scc_members.get(rep)
             && members.iter().any(|m| {
-                self.vars.get(m).is_some_and(|b| {
+                self.var_get(m).is_some_and(|b| {
                     let guard = b.bounds.bounds().read();
                     !guard.hints.neg.is_empty()
                         || (self.direct_neg.contains(m) && !guard.lbs.is_empty())
@@ -587,7 +623,7 @@ impl<'a> SchemeBuilder<'a> {
             .cloned()
             .unwrap_or_else(|| vec![rep.clone()]);
         for m in &members {
-            if let Some(entry) = self.vars.get(m) {
+            if let Some(entry) = self.var_get(m) {
                 if matches!(entry.bounds, FlowVarKind::Weak(_)) {
                     is_weak = true;
                 }
@@ -630,7 +666,7 @@ impl<'a> SchemeBuilder<'a> {
 
         let res = match ty {
             Ty::Var(v) => {
-                if !self.vars.contains_key(&v.def) {
+                if !self.var_contains(&v.def) {
                     return ty.clone();
                 }
                 let rep = self.rep_of(&v.def);
@@ -661,7 +697,7 @@ impl<'a> SchemeBuilder<'a> {
                     // Positive-only variable -> union of rebuilt lower bounds.
                     let mut raw_lbs = Vec::new();
                     for m in &members {
-                        if let Some(entry) = self.vars.get(m) {
+                        if let Some(entry) = self.var_get(m) {
                             let b = entry.bounds.bounds().read();
                             for lb in b.lbs.iter() {
                                 if let Ty::Var(u) = lb
@@ -694,7 +730,7 @@ impl<'a> SchemeBuilder<'a> {
                     // Negative-only variable -> intersection of rebuilt upper bounds.
                     let mut raw_ubs = Vec::new();
                     for m in &members {
-                        if let Some(entry) = self.vars.get(m) {
+                        if let Some(entry) = self.var_get(m) {
                             let b = entry.bounds.bounds().read();
                             for ub in b.ubs.iter() {
                                 if let Ty::Var(w) = ub
@@ -900,7 +936,7 @@ impl<'a> SchemeBuilder<'a> {
             let mut raw_lbs = Vec::new();
             let mut raw_ubs = Vec::new();
             for m in &members {
-                if let Some(entry) = self.vars.get(m) {
+                if let Some(entry) = self.var_get(m) {
                     let b = entry.bounds.bounds().read();
                     for lb in b.lbs.iter() {
                         if let Ty::Var(u) = lb
