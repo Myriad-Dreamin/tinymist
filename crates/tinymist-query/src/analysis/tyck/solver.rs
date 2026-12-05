@@ -473,6 +473,37 @@ impl TypeChecker<'_> {
         }
     }
 
+    /// Returns true if `ty` has nesting depth strictly greater than `limit`
+    /// (used to stop unbounded equirecursive unrolling of `Binary`/`If` terms).
+    fn ty_depth_exceeds(ty: &Ty, limit: usize) -> bool {
+        if limit == 0 {
+            return true;
+        }
+        let next = limit - 1;
+        match ty {
+            Ty::Binary(b) => {
+                let [l, r] = b.operands();
+                Self::ty_depth_exceeds(l, next) || Self::ty_depth_exceeds(r, next)
+            }
+            Ty::If(i) => {
+                Self::ty_depth_exceeds(&i.cond, next)
+                    || Self::ty_depth_exceeds(&i.then, next)
+                    || Self::ty_depth_exceeds(&i.else_, next)
+            }
+            Ty::Union(v) | Ty::Inter(v) | Ty::Tuple(v) => {
+                v.iter().any(|t| Self::ty_depth_exceeds(t, next))
+            }
+            Ty::Let(b) => {
+                b.lbs.iter().any(|t| Self::ty_depth_exceeds(t, next))
+                    || b.ubs.iter().any(|t| Self::ty_depth_exceeds(t, next))
+            }
+            Ty::Array(e) | Ty::Neg(e) => Self::ty_depth_exceeds(e, next),
+            Ty::Unary(u) => Self::ty_depth_exceeds(&u.lhs, next),
+            Ty::Select(sel) => Self::ty_depth_exceeds(&sel.ty, next),
+            _ => false,
+        }
+    }
+
     /// Biunification for `(Ty::Var(v), rhs)` where `rhs` is not a `Ty::Var`.
     fn constrain_var_rhs(&mut self, v: &Interned<TypeVar>, rhs: &Ty) {
         crate::log_debug_ct!("constrain var {v:?} ⪯ {rhs:?}");
@@ -483,6 +514,9 @@ impl TypeChecker<'_> {
         let lv = self.var_level(&v.def);
         let rhs = self.extrude(rhs, false, lv);
         if matches!(rhs, Ty::Any) {
+            return;
+        }
+        if matches!(rhs, Ty::Binary(_) | Ty::If(_)) && Self::ty_depth_exceeds(&rhs, 4) {
             return;
         }
 
@@ -516,6 +550,12 @@ impl TypeChecker<'_> {
             return;
         }
         if matches!(lhs, Ty::Any) {
+            return;
+        }
+        if matches!(lhs, Ty::Binary(_) | Ty::If(_))
+            && (Self::ty_depth_exceeds(lhs, 3)
+                || Self::type_contains_var(lhs, &v.def) != Some(false))
+        {
             return;
         }
 

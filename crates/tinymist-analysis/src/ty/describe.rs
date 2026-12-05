@@ -156,7 +156,23 @@ impl TypeDescriber {
             Ty::Union(types) => {
                 self.describe_iter(types);
             }
-            Ty::Inter(_) | Ty::Neg(_) => {
+            Ty::Inter(items) => {
+                let norm = super::dnf::normalize_boolean(ty);
+                if norm != *ty {
+                    return self.describe(&norm);
+                }
+                let concrete: Vec<Ty> = items
+                    .iter()
+                    .filter(|t| !matches!(t, Ty::Var(_) | Ty::Neg(_) | Ty::Any))
+                    .cloned()
+                    .collect();
+                if !concrete.is_empty() {
+                    self.describe_iter(&concrete);
+                    return EcoString::new();
+                }
+                return "any".into();
+            }
+            Ty::Neg(_) => {
                 let norm = super::dnf::normalize_boolean(ty);
                 if norm != *ty {
                     return self.describe(&norm);
@@ -237,7 +253,47 @@ impl TypeDescriber {
             Ty::Pattern(..) => {
                 return "pattern".into();
             }
-            Ty::Select(..) | Ty::Unary(..) | Ty::Binary(..) | Ty::If(..) => return "any".into(),
+            Ty::If(if_ty) => {
+                let t = self.describe(&if_ty.then);
+                if !t.is_empty() {
+                    self.results.insert(t);
+                }
+                let e = self.describe(&if_ty.else_);
+                if !e.is_empty() {
+                    self.results.insert(e);
+                }
+            }
+            Ty::Binary(bin) => {
+                use typst::syntax::ast::BinOp;
+                match bin.op {
+                    BinOp::Eq
+                    | BinOp::Neq
+                    | BinOp::Lt
+                    | BinOp::Gt
+                    | BinOp::Leq
+                    | BinOp::Geq
+                    | BinOp::And
+                    | BinOp::Or
+                    | BinOp::In
+                    | BinOp::NotIn => return "bool".into(),
+                    BinOp::Assign
+                    | BinOp::AddAssign
+                    | BinOp::SubAssign
+                    | BinOp::MulAssign
+                    | BinOp::DivAssign => return "none".into(),
+                    _ => return "any".into(),
+                }
+            }
+            Ty::Unary(un) => {
+                use crate::syntax::UnaryOp;
+                match un.op {
+                    UnaryOp::Not => return "bool".into(),
+                    UnaryOp::TypeOf => return "type".into(),
+                    UnaryOp::Context => return "content".into(),
+                    _ => return "any".into(),
+                }
+            }
+            Ty::Select(..) => return "any".into(),
         }
 
         EcoString::new()

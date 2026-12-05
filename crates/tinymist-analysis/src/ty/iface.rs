@@ -355,6 +355,31 @@ impl IfaceCheckDriver<'_> {
                     pol,
                 );
             }
+            Ty::Inter(items) => {
+                let norm = super::dnf::normalize_boolean(at);
+                if norm != *at {
+                    self.ty(&norm, pol);
+                } else {
+                    for item in items.iter() {
+                        self.ty(item, pol);
+                    }
+                }
+            }
+            Ty::Neg(_) => {
+                let norm = super::dnf::normalize_boolean(at);
+                if norm != *at {
+                    self.ty(&norm, pol);
+                }
+            }
+            Ty::If(if_ty) => {
+                self.ty(&if_ty.then, pol);
+                self.ty(&if_ty.else_, pol);
+            }
+            Ty::Binary(bin) if bin.op == typst::syntax::ast::BinOp::Add => {
+                let [lhs, rhs] = bin.operands();
+                self.ty(lhs, pol);
+                self.ty(rhs, pol);
+            }
             Ty::Var(..) => at.bounds(pol, self),
             _ if at.has_bounds() => at.bounds(pol, self),
             _ => {}

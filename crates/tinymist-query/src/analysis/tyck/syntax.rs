@@ -648,7 +648,10 @@ impl TypeChecker<'_> {
             let scheme_hit = worker
                 .base
                 .resolve_callee_scheme(&callee)
-                .filter(|(decl, _)| !worker.base.solver.active_instantiations.contains(decl));
+                .filter(|(decl, _)| {
+                    worker.base.solver.active_instantiations.len() < 3
+                        && !worker.base.solver.active_instantiations.contains(decl)
+                });
             if let Some((fn_decl, scheme)) = scheme_hit {
                 // Instantiate the compact PolyScheme for sound polymorphic call
                 // checking and cross-file higher-order callback propagation.

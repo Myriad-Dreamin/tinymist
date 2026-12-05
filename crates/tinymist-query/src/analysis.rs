@@ -391,6 +391,9 @@ mod type_check_tests {
             let mut vars = info
                 .vars
                 .values()
+                .filter(|bounds| {
+                    !matches!(bounds.var.def.as_ref(), crate::syntax::Decl::Generated(_))
+                })
                 .map(|bounds| (bounds.name(), bounds))
                 .collect::<Vec<_>>();
 

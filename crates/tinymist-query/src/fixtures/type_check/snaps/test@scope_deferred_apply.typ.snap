@@ -36,7 +36,7 @@ input_file: crates/tinymist-query/src/fixtures/type_check/scope_deferred_apply.t
 "r" = (@definitions) => {}
 "definitions" = ( ⪰ Type(array) | Type(dictionary) | Type(str))
 "entry" = {}
-"n_defs" = ( ⪰ 0 | (Type(int) | Type(int)))
+"n_defs" = ( ⪰ Type(int) | 0)
 "key" = Any
 "def" = Any
 "key" = Any
@@ -171,7 +171,7 @@ input_file: crates/tinymist-query/src/fixtures/type_check/scope_deferred_apply.t
 1604..1610 -> @n_defs
 1613..1624 -> @definitions
 1613..1628 -> (Func(len) | Func(len) | (Func(len) | Func(len) | @v"definitions".len))
-1613..1630 -> (Type(int) | Type(int))
+1613..1630 -> Type(int)
 1638..1644 -> @n_defs
 1658..1663 -> Func(panic)
 1658..1668 -> Never
