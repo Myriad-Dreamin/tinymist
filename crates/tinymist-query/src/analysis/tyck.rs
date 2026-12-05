@@ -26,7 +26,8 @@ mod syntax;
 pub(crate) use apply::*;
 pub(crate) use flow::*;
 pub(crate) use scope::{
-    CachedScopeType, scope_type_check, single_scope_type_info, type_check_file_incremental,
+    CachedScopeType, apply_callsite_arg_overlay, scope_type_check, single_scope_type_info,
+    type_check_file_incremental,
 };
 pub(crate) use select::*;
 pub(crate) use solver::*;

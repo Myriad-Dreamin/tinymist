@@ -36,7 +36,8 @@ use typst_shim::syntax::VirtualPathExt;
 
 use super::{
     AnalysisComponent, CachedScopeType, ComponentCoordinator, DependencyAdmission, ExprStage,
-    LspQuerySnapshot, scope_type_check, single_scope_type_info, type_check_file_incremental,
+    LspQuerySnapshot, apply_callsite_arg_overlay, scope_type_check, single_scope_type_info,
+    type_check_file_incremental,
 };
 use crate::adt::revision::{RevisionLock, RevisionManager, RevisionManagerLike, RevisionSlot};
 use crate::analysis::prelude::*;
@@ -1330,11 +1331,26 @@ impl SharedContext {
     pub(crate) fn post_type_of_node(self: &Arc<Self>, node: LinkedNode) -> Option<Ty> {
         let id = node.span().id()?;
         let source = self.source_by_id(id).ok()?;
-        let ty_chk = self.type_check_scope_at(&source, node.span());
+        let ei = self.expr_stage(&source);
+        let scope_id = ei.scope_index.scope_at_span(&source, node.span());
+        let ty_chk = self
+            .scope_type_check(&scope_id, true)
+            .map(|s| single_scope_type_info(&ei, &s))
+            .unwrap_or_else(|| self.type_check(&source));
 
-        let ty = post_type_check(self.clone(), &ty_chk, node.clone())
-            .or_else(|| ty_chk.type_of_span(node.span()))?;
-        Some(ty_chk.simplify(ty, false))
+        let span_ty = ty_chk.type_of_span(node.span());
+        let raw_ty =
+            post_type_check(self.clone(), &ty_chk, node.clone()).or_else(|| span_ty.clone())?;
+        let simplified = ty_chk.simplify(raw_ty.clone(), false);
+        let overlay_source = span_ty.as_ref().unwrap_or(&raw_ty);
+        Some(apply_callsite_arg_overlay(
+            self,
+            &ei,
+            &scope_id,
+            &ty_chk,
+            overlay_source,
+            simplified,
+        ))
     }
 
     pub(crate) fn sig_of_def(self: &Arc<Self>, def: Definition) -> Option<Signature> {
