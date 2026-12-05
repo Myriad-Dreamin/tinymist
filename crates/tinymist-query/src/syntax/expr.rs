@@ -21,7 +21,7 @@ use crate::{
     ty::{BuiltinTy, InsTy, Ty},
 };
 
-use super::{DocCommentMatcher, InterpretMode, def::*};
+use super::{DocCommentMatcher, InterpretMode, ScopeIndex, def::*};
 
 /// Resolves module exports while one syntax-analysis pass is running.
 pub(crate) trait ExportLookup {
@@ -122,18 +122,22 @@ pub(crate) fn expr_of(
     worker.collect_buffer();
     let module_items = std::mem::take(&mut worker.module_items);
 
+    let docstrings = std::mem::take(docstrings_base.lock().deref_mut());
+    let scope_index = ScopeIndex::build(source.id(), &source, &root, &docstrings);
+
     let info = ExprInfoRepr {
         fid: source.id(),
         revision,
         source: source.clone(),
         resolves: HashMap::from_iter(std::mem::take(resolves_base.lock().deref_mut())),
         module_docstring,
-        docstrings: std::mem::take(docstrings_base.lock().deref_mut()),
+        docstrings,
         imports: HashMap::from_iter(std::mem::take(imports_base.lock().deref_mut())),
         exports,
         exprs: std::mem::take(exprs_base.lock().deref_mut()),
         root,
         module_items,
+        scope_index,
     };
     crate::log_debug_ct!("expr_of end {:?}", source.id());
 
@@ -1453,9 +1457,152 @@ fn none_expr() -> Expr {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{ScopeId, ScopeKey};
     #[test]
     fn test_expr_size() {
         use super::*;
         assert!(size_of::<Expr>() <= size_of::<usize>() * 2);
+    }
+
+    #[test]
+    fn scope_index_isolates_func_body_fingerprints_across_edits() {
+        let src_v1 = r#"
+#let cfg = (scale: 2)
+#let alpha(x) = {
+  let y = x + cfg.scale
+  y
+}
+#let beta(z) = {
+  z + 1
+}
+#let out = alpha(10)
+"#;
+        let src_v2 = r#"
+// Added leading comment block shifting all byte offsets and spans.
+// Line 2 of comment.
+#let cfg = (scale: 2)
+#let alpha(x) = {
+  let y = x + cfg.scale
+  y
+}
+#let beta(z) = {
+  let changed = z * 42
+  changed + 99
+}
+#let out = alpha(10)
+"#;
+
+        let fp_alpha = parking_lot::Mutex::new(Vec::new());
+        let fp_beta = parking_lot::Mutex::new(Vec::new());
+        let fp_file = parking_lot::Mutex::new(Vec::new());
+
+        for src in [src_v1, src_v2] {
+            crate::tests::run_with_sources(src, |verse, path| {
+                crate::tests::run_with_ctx(verse, path, &|ctx, path| {
+                    let s = ctx.source_by_path(&path).unwrap();
+                    let ei = ctx.expr_stage(&s);
+                    let fid = s.id();
+                    let alpha_id = ScopeId::Func(ScopeKey {
+                        fid,
+                        name: "alpha".into(),
+                        ordinal: 0,
+                    });
+                    let beta_id = ScopeId::Func(ScopeKey {
+                        fid,
+                        name: "beta".into(),
+                        ordinal: 0,
+                    });
+                    let alpha = ei.scope_index.scopes.get(&alpha_id).expect("alpha scope");
+                    let beta = ei.scope_index.scopes.get(&beta_id).expect("beta scope");
+                    let file = ei
+                        .scope_index
+                        .scopes
+                        .get(&ScopeId::File(fid))
+                        .expect("file scope");
+
+                    assert!(
+                        alpha.captures.iter().any(|d| d.name().as_ref() == "cfg"),
+                        "alpha must capture cfg, got: {:?}",
+                        alpha.captures
+                    );
+                    assert!(
+                        file.callees.iter().any(|d| d.name().as_ref() == "alpha"),
+                        "file scope must record alpha callee, got: {:?}",
+                        file.callees
+                    );
+
+                    // Cursor inside alpha resolves to alpha's FuncScope; top-level resolves to FileScope.
+                    let alpha_off = s.text().find("let y = x").unwrap();
+                    assert_eq!(ei.scope_index.scope_at_offset(fid, alpha_off), alpha_id);
+                    let top_off = s.text().find("let out = alpha").unwrap();
+                    assert_eq!(
+                        ei.scope_index.scope_at_offset(fid, top_off),
+                        ScopeId::File(fid)
+                    );
+
+                    fp_alpha.lock().push(alpha.body_fingerprint);
+                    fp_beta.lock().push(beta.body_fingerprint);
+                    fp_file.lock().push(file.body_fingerprint);
+                });
+            });
+        }
+
+        let fp_alpha = fp_alpha.into_inner();
+        let fp_beta = fp_beta.into_inner();
+        let fp_file = fp_file.into_inner();
+        assert_eq!(
+            fp_alpha[0], fp_alpha[1],
+            "editing beta and shifting offsets must NOT change alpha body_fingerprint"
+        );
+        assert_eq!(
+            fp_file[0], fp_file[1],
+            "editing beta body must NOT change FileScope fingerprint"
+        );
+        assert_ne!(
+            fp_beta[0], fp_beta[1],
+            "editing beta body MUST change beta body_fingerprint"
+        );
+    }
+
+    #[test]
+    fn scope_index_preserves_sequential_file_shadowing() {
+        let src = r#"
+#let x = 1
+#let f() = x
+#let x = "hi"
+#let g() = x
+"#;
+        crate::tests::run_with_sources(src, |verse, path| {
+            crate::tests::run_with_ctx(verse, path, &|ctx, path| {
+                let s = ctx.source_by_path(&path).unwrap();
+                let ei = ctx.expr_stage(&s);
+                let fid = s.id();
+                let f = ei
+                    .scope_index
+                    .scopes
+                    .get(&ScopeId::Func(ScopeKey {
+                        fid,
+                        name: "f".into(),
+                        ordinal: 0,
+                    }))
+                    .expect("f scope");
+                let g = ei
+                    .scope_index
+                    .scopes
+                    .get(&ScopeId::Func(ScopeKey {
+                        fid,
+                        name: "g".into(),
+                        ordinal: 0,
+                    }))
+                    .expect("g scope");
+                assert_eq!(f.captures.len(), 1);
+                assert_eq!(g.captures.len(), 1);
+                assert_ne!(
+                    f.captures[0], g.captures[0],
+                    "f and g must capture distinct shadowed DeclExprs for x"
+                );
+                assert_eq!(ei.scope_index.file_items.len(), 4);
+            });
+        });
     }
 }

@@ -11,5 +11,7 @@ pub use matcher::*;
 
 pub mod def;
 pub use def::*;
+pub mod scope;
+pub use scope::*;
 pub(crate) mod repr;
 use repr::*;

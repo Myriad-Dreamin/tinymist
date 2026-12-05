@@ -81,6 +81,9 @@ pub struct ExprInfoRepr {
     pub docstrings: FxHashMap<DeclExpr, Arc<DocString>>,
     /// Layout information for module import items in this file.
     pub module_items: FxHashMap<Interned<Decl>, ModuleItemLayout>,
+    /// Per-scope index separating top-level sequential `FileScope` items from
+    /// independent `FuncScope` bodies with position-independent fingerprints.
+    pub scope_index: super::scope::ScopeIndex,
 }
 
 impl std::hash::Hash for ExprInfoRepr {
