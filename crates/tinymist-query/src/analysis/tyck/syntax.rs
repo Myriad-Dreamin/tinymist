@@ -523,6 +523,8 @@ impl TypeChecker<'_> {
             resultant: vec![base],
         };
         ty.select(&field, true, &mut worker);
+        let mut seen_res = FxHashSet::default();
+        worker.resultant.retain(|t| seen_res.insert(t.clone()));
         let res = Ty::from_types(worker.resultant.into_iter());
         self.info.witness_at_least(select_site, res.clone());
         res
@@ -567,9 +569,35 @@ impl TypeChecker<'_> {
                 call_site: apply.callee.span(),
                 call_raw_for_with: Some(callee.clone()),
                 resultant: vec![],
+                matched_any: false,
             };
             callee.call(&args, true, &mut worker);
-            let res = Ty::from_types(worker.resultant.into_iter());
+            let matched_any = worker.matched_any;
+            let mut resultant = worker.resultant;
+            // MLscript higher-order call rule: when calling an unconstrained
+            // variable or live callback parameter `f(args)`, emit `f <: (args) => ret`
+            // so contravariant argument types flow into callbacks passed later.
+            if let Ty::Var(callee_var) = &callee
+                && !matches!(callee_var.def.as_ref(), Decl::Func(..) | Decl::Module(..))
+                && (self.live_input_vars.contains(&callee_var.def)
+                    || (!matched_any
+                        && self.var_level(&callee_var.def) > 0
+                        && self
+                            .info
+                            .vars
+                            .get(&callee_var.def)
+                            .is_some_and(|b| b.bounds.bounds().read().lbs.is_empty())))
+            {
+                let ret = Ty::Var(self.fresh_var("ret", self.solver.current_level));
+                let call_sig = Ty::Func(args.as_ref().clone().with_body(ret.clone()).into());
+                self.constrain(&callee, &call_sig);
+                if !matched_any {
+                    resultant.push(ret);
+                }
+            }
+            let mut seen_res = FxHashSet::default();
+            resultant.retain(|t| seen_res.insert(t.clone()));
+            let res = Ty::from_types(resultant.into_iter());
             let res = self.materialize_tuple_spreads(res);
             self.info.witness_at_least(apply.span, res.clone());
             return res;
@@ -590,17 +618,29 @@ impl TypeChecker<'_> {
     }
 
     fn is_arguments_like(&self, ty: &Ty) -> bool {
+        self.is_arguments_like_rec(ty, &mut FxHashSet::default())
+    }
+
+    fn is_arguments_like_rec(&self, ty: &Ty, visited: &mut FxHashSet<DeclExpr>) -> bool {
         match ty {
             Ty::Args(_) | Ty::Builtin(BuiltinTy::Args) => true,
             Ty::Var(var) => {
+                if !visited.insert(var.def.clone()) {
+                    return false;
+                }
                 let Some(bounds) = self.info.vars.get(&var.def) else {
                     return false;
                 };
                 let lbs = bounds.bounds.bounds().read().lbs.clone();
-                lbs.iter().any(|lb| self.is_arguments_like(lb))
+                lbs.iter().any(|lb| self.is_arguments_like_rec(lb, visited))
             }
-            Ty::Let(bounds) => bounds.lbs.iter().any(|lb| self.is_arguments_like(lb)),
-            Ty::Union(types) => types.iter().any(|ty| self.is_arguments_like(ty)),
+            Ty::Let(bounds) => bounds
+                .lbs
+                .iter()
+                .any(|lb| self.is_arguments_like_rec(lb, visited)),
+            Ty::Union(types) => types
+                .iter()
+                .any(|ty| self.is_arguments_like_rec(ty, visited)),
             _ => false,
         }
     }
@@ -732,6 +772,7 @@ impl TypeChecker<'_> {
 
     fn check_func(&mut self, func: &Interned<FuncExpr>) -> Ty {
         let def_id = func.decl.clone();
+        let outer_level = self.solver.current_level;
         let var = Ty::Var(self.get_var(&def_id));
 
         let docstring = self.check_docstring(&def_id);
@@ -739,6 +780,7 @@ impl TypeChecker<'_> {
 
         crate::log_debug_ct!("check closure: {func:?} with docs {docstring:#?}");
 
+        self.solver.current_level = outer_level + 1;
         let (sig, defaults) = self.check_pattern_sig(Some(&def_id), &func.params, docstring);
         let input_bounds = self.snapshot_function_input_bounds(&sig);
         let input_defs = input_bounds
@@ -764,6 +806,8 @@ impl TypeChecker<'_> {
         for def in input_defs {
             self.input_contract_bounds.remove(&def);
         }
+        self.solver.current_level = outer_level;
+        self.solver.poly_levels.insert(def_id.clone(), outer_level);
 
         // freeze the signature
         for inp in sig.inputs.iter() {
@@ -931,6 +975,7 @@ impl TypeChecker<'_> {
                 // call_site: set_rule.target().span(),
                 call_raw_for_with: Some(callee.clone()),
                 resultant: vec![],
+                matched_any: false,
             };
             callee.call(&args, true, &mut worker);
             return Ty::from_types(worker.resultant.into_iter());
@@ -1065,6 +1110,24 @@ impl TypeChecker<'_> {
         // A loop body may execute zero times.
         self.live_input_vars.extend(loop_live_input_vars);
 
+        // Reverse container constraint: if `iter` is an open variable (not known
+        // to be a dictionary), propagate element constraints back as `iter <: Array<pattern>`.
+        if matches!(for_loop.pattern.as_ref(), Pattern::Simple(..))
+            && let Ty::Var(var) = &iter
+            && let Some(bounds) = self.info.vars.get(&var.def)
+        {
+            let is_dict_like = bounds
+                .bounds
+                .bounds()
+                .read()
+                .lbs
+                .iter()
+                .any(|lb| lb.is_dict());
+            if !is_dict_like {
+                self.constrain(&iter, &Ty::Array(pattern.clone().into()));
+            }
+        }
+
         Ty::Any
     }
 
@@ -1075,13 +1138,21 @@ impl TypeChecker<'_> {
     }
 
     fn tuple_iter_element_type(&self, elems: &[Ty]) -> Option<Ty> {
+        self.tuple_iter_element_type_rec(elems, &mut FxHashSet::default())
+    }
+
+    fn tuple_iter_element_type_rec(
+        &self,
+        elems: &[Ty],
+        visited: &mut FxHashSet<DeclExpr>,
+    ) -> Option<Ty> {
         let mut types = vec![];
 
         for elem in elems {
             if let Ty::Unary(unary) = elem
                 && unary.op == UnaryOp::Spread
             {
-                if let Some(elem) = self.spread_iter_element_type(&unary.lhs) {
+                if let Some(elem) = self.spread_iter_element_type_rec(&unary.lhs, visited) {
                     types.push(elem);
                 }
                 continue;
@@ -1093,21 +1164,28 @@ impl TypeChecker<'_> {
         (!types.is_empty()).then(|| Ty::from_types(types.into_iter()))
     }
 
-    fn spread_iter_element_type(&self, source: &Ty) -> Option<Ty> {
+    fn spread_iter_element_type_rec(
+        &self,
+        source: &Ty,
+        visited: &mut FxHashSet<DeclExpr>,
+    ) -> Option<Ty> {
         match source {
             Ty::Array(elem) => Some(elem.as_ref().clone()),
-            Ty::Tuple(elems) => self.tuple_iter_element_type(elems),
-            Ty::Args(args) => self.args_iter_element_type(args),
+            Ty::Tuple(elems) => self.tuple_iter_element_type_rec(elems, visited),
+            Ty::Args(args) => self.args_iter_element_type_rec(args, visited),
             Ty::Var(var) if self.is_arguments_like(source) => Some(Ty::Unary(TypeUnary::new(
                 UnaryOp::ElementOf,
                 Ty::Var(var.clone()),
             ))),
             Ty::Var(var) => {
+                if !visited.insert(var.def.clone()) {
+                    return None;
+                }
                 let bounds = self.info.vars.get(&var.def)?;
                 let lbs = bounds.bounds.bounds().read().lbs.clone();
                 let elems = lbs
                     .iter()
-                    .filter_map(|lb| self.spread_iter_element_type(lb))
+                    .filter_map(|lb| self.spread_iter_element_type_rec(lb, visited))
                     .collect::<Vec<_>>();
                 (!elems.is_empty()).then(|| Ty::from_types(elems.into_iter()))
             }
@@ -1115,7 +1193,7 @@ impl TypeChecker<'_> {
                 let elems = bounds
                     .lbs
                     .iter()
-                    .filter_map(|lb| self.spread_iter_element_type(lb))
+                    .filter_map(|lb| self.spread_iter_element_type_rec(lb, visited))
                     .collect::<Vec<_>>();
                 (!elems.is_empty()).then(|| Ty::from_types(elems.into_iter()))
             }
@@ -1126,10 +1204,14 @@ impl TypeChecker<'_> {
         }
     }
 
-    fn args_iter_element_type(&self, args: &ArgsTy) -> Option<Ty> {
+    fn args_iter_element_type_rec(
+        &self,
+        args: &ArgsTy,
+        visited: &mut FxHashSet<DeclExpr>,
+    ) -> Option<Ty> {
         let mut elems = args.positional_params().cloned().collect::<Vec<_>>();
         if let Some(rest) = args.rest_param()
-            && let Some(elem) = self.spread_iter_element_type(rest)
+            && let Some(elem) = self.spread_iter_element_type_rec(rest, visited)
         {
             elems.push(elem);
         }

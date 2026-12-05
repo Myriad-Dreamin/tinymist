@@ -439,12 +439,18 @@ impl TypeSimplifier<'_, '_> {
 
         if !self.principal || ((pol) && !decl.is_some_and(|decl| self.negatives.contains(decl))) {
             for lb in lbs_iter {
-                lbs.insert(self.transform(lb, pol, signature_binders));
+                let t = self.transform(lb, pol, signature_binders);
+                if !matches!(t, Ty::Any) {
+                    lbs.insert(t);
+                }
             }
         }
         if !self.principal || ((!pol) && !decl.is_some_and(|decl| self.positives.contains(decl))) {
             for ub in ubs_iter {
-                ubs.insert(self.transform(ub, !pol, signature_binders));
+                let t = self.transform(ub, !pol, signature_binders);
+                if !matches!(t, Ty::Any) {
+                    ubs.insert(t);
+                }
             }
         }
 
@@ -457,6 +463,8 @@ impl TypeSimplifier<'_, '_> {
             }
         } else if lbs.is_empty() && ubs.len() == 1 {
             return ubs.into_iter().next().unwrap();
+        } else if lbs.len() == 1 && lbs == ubs {
+            return lbs.into_iter().next().unwrap();
         }
 
         // todo: bad performance

@@ -12,10 +12,12 @@ pub struct ApplyTypeChecker<'a, 'b> {
     pub call_site: Span,
     pub call_raw_for_with: Option<Ty>,
     pub resultant: Vec<Ty>,
+    pub matched_any: bool,
 }
 
 impl ApplyChecker for ApplyTypeChecker<'_, '_> {
     fn apply(&mut self, sig: Sig, args: &Interned<ArgsTy>, pol: bool) {
+        self.matched_any = true;
         let (sig, is_partialize) = match sig {
             Sig::Partialize(sig) => (*sig, true),
             sig => (sig, false),
@@ -56,6 +58,7 @@ impl ApplyChecker for ApplyTypeChecker<'_, '_> {
                                             call_site: Span::detached(),
                                             call_raw_for_with: None,
                                             resultant: vec![],
+                                            matched_any: false,
                                         };
                                         p0.call(&args, true, &mut mapper);
                                         Ty::from_types(mapper.resultant.into_iter())
@@ -71,6 +74,7 @@ impl ApplyChecker for ApplyTypeChecker<'_, '_> {
                                     call_site: Span::detached(),
                                     call_raw_for_with: None,
                                     resultant: vec![],
+                                    matched_any: false,
                                 };
                                 p0.call(&args, true, &mut mapper);
                                 let res = Ty::from_types(mapper.resultant.into_iter());
