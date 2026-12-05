@@ -454,6 +454,9 @@ impl TypeChecker<'_> {
     fn check_unary(&mut self, unary: &Interned<UnExpr>) -> Ty {
         let op = unary.op;
         let lhs = self.check(&unary.lhs);
+        if op == UnaryOp::Context {
+            return Ty::Builtin(BuiltinTy::Content(None));
+        }
         Ty::Unary(TypeUnary::new(op, lhs))
     }
 
@@ -979,9 +982,9 @@ impl TypeChecker<'_> {
     }
 
     fn check_contextual(&mut self, expr: &Interned<Expr>) -> Ty {
-        let body = self.check(expr);
+        let _body = self.check(expr);
 
-        Ty::Unary(TypeUnary::new(UnaryOp::Context, body))
+        Ty::Builtin(BuiltinTy::Content(None))
     }
 
     fn check_conditional(&mut self, if_expr: &Interned<IfExpr>) -> Ty {

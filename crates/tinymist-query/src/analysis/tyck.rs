@@ -2069,3 +2069,39 @@ mod type_check_stats_tests {
         });
     }
 }
+
+#[cfg(test)]
+mod context_type_tests {
+    use super::*;
+
+    #[test]
+    fn context_returns_content_and_keeps_inner_constraints() {
+        let source = "#let styled(c) = context text(fill: c)[hi]\n#let val = context (1 + 2)\n";
+        crate::tests::run_with_sources(source, |verse, path| {
+            crate::tests::run_with_ctx(verse, path, &|ctx, path| {
+                let src = ctx.source_by_path(&path).unwrap();
+                let info = ctx.type_check(&src);
+                let var_ty = |name: &str, pol: bool| {
+                    let bounds = info
+                        .vars
+                        .values()
+                        .find(|v| v.name().as_ref() == name)
+                        .unwrap();
+                    info.simplify(bounds.as_type(), pol)
+                };
+
+                assert_eq!(var_ty("val", true), Ty::Builtin(BuiltinTy::Content(None)));
+                let Ty::Func(sig) = var_ty("styled", true) else {
+                    panic!("expected function signature for styled");
+                };
+                assert_eq!(sig.body, Some(Ty::Builtin(BuiltinTy::Content(None))));
+                let param_ty = var_ty("c", false);
+                assert_ne!(
+                    param_ty,
+                    Ty::Any,
+                    "parameter constraint inside context body must still be inferred"
+                );
+            });
+        });
+    }
+}

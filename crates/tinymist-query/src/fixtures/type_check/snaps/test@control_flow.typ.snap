@@ -1,11 +1,12 @@
 ---
 source: crates/tinymist-query/src/analysis.rs
+assertion_line: 381
 expression: result
 input_file: crates/tinymist-query/src/fixtures/type_check/control_flow.typ
 ---
 "x0" = IfTy { cond: true, then: 1, else_: None }
 "x1" = IfTy { cond: false, then: 2, else_: None }
-"x2" = TypeUnary { lhs: IfTy { cond: TypeBinary { operands: (Type(int), 0), op: Gt }, then: 1, else_: 2 }, op: Context }
+"x2" = Content
 =====
 5..7 -> @x0
 31..33 -> @x1

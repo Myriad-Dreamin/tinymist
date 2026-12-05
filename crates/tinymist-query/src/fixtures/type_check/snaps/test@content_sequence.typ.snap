@@ -1,12 +1,13 @@
 ---
 source: crates/tinymist-query/src/analysis.rs
+assertion_line: 381
 expression: result
 input_file: crates/tinymist-query/src/fixtures/type_check/content_sequence.typ
 ---
-"joined-context" = () => TypeUnary { lhs: Undef, op: Context }
-"mixed-context" = (@x) => TypeUnary { lhs: @x, op: Context }
+"joined-context" = () => Content
+"mixed-context" = (@x) => Content
 "x" = Any
-"return-or-content" = (@cond) => TypeUnary { lhs: Content(text), op: Context }
+"return-or-content" = (@cond) => Content
 "cond" = Any
 "repeated-content-loops" = (@items) => Any
 "items" = Any
