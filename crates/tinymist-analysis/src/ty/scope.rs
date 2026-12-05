@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use typst::syntax::Span;
 
 use crate::docs::UntypedDefDocs;
@@ -97,8 +97,8 @@ pub struct ScopeTypeInfo {
     pub external_vars: FxHashMap<DeclExpr, TypeVarBounds>,
     /// Checked documentation attached to definitions in this scope.
     pub var_docs: FxHashMap<DeclExpr, Arc<UntypedDefDocs>>,
-    /// Span-to-type witness map strictly inside this scope.
-    pub mapping: FxHashMap<Span, FxHashSet<Ty>>,
+    /// Compact flat span-to-type witness table strictly inside this scope.
+    pub mapping: Box<[(Span, Ty)]>,
     /// Outgoing call arguments observed inside this scope (`callee -> args`),
     /// consumed read-only by LSP completion/hover overlays without mutating
     /// callees.
@@ -110,10 +110,13 @@ pub struct ScopeTypeInfo {
 impl ScopeTypeInfo {
     /// Gets the witnessed type at `site` inside this scope.
     pub fn type_of_span(&self, site: Span) -> Option<Ty> {
-        self.mapping
-            .get(&site)
-            .cloned()
-            .map(|types| Ty::from_types(types.into_iter()))
+        let mut iter = self
+            .mapping
+            .iter()
+            .filter_map(|(s, ty)| (*s == site).then(|| ty.clone()))
+            .peekable();
+        iter.peek()?;
+        Some(Ty::iter_union(iter))
     }
 
     /// Lazily builds and returns the immutable [`PolyScheme`] and its 128-bit

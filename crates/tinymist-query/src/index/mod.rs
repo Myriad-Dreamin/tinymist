@@ -14,6 +14,7 @@ use crate::prelude::Definition;
 use crate::{LocalContext, path_to_url};
 use ecow::EcoString;
 use lsp_types::{Hover, Url};
+use rayon::prelude::*;
 use tinymist_analysis::docs::DefDocs;
 use tinymist_analysis::syntax::classify_syntax;
 use tinymist_std::error::WithContextUntyped;
@@ -331,6 +332,20 @@ pub fn knowledge(ctx: &mut LocalContext) -> tinymist_std::Result<Knowledge> {
         if !files.contains(&fid) {
             files.push(fid);
         }
+    }
+
+    if files.len() >= 2 && rayon::current_thread_index().is_none() {
+        let shared = ctx.shared().clone();
+        files.par_iter().for_each(|fid| {
+            if let Ok(source) = shared.source_by_id(*fid) {
+                shared.expr_stage(&source);
+            }
+        });
+        files.par_iter().for_each(|fid| {
+            if let Ok(source) = shared.source_by_id(*fid) {
+                shared.type_check(&source);
+            }
+        });
     }
 
     let mut worker = DumpWorker {

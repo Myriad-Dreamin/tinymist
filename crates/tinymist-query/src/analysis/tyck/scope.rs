@@ -18,6 +18,7 @@ use tinymist_analysis::ty::{
 };
 use typst::syntax::ast::BinOp;
 
+use super::super::global::InFlightScopeClaim;
 use super::{SharedContext, SolverState, TypeChecker, TypstFileId};
 use crate::adt::interner::Interned;
 use crate::docs::UntypedDefDocs;
@@ -153,7 +154,7 @@ pub(crate) fn check_func_scope(
         local_vars,
         external_vars,
         var_docs: checker.info.var_docs,
-        mapping: checker.info.mapping,
+        mapping: flatten_mapping(checker.info.mapping),
         outgoing_calls,
         result: ScopeTypeResult::Func {
             sig,
@@ -294,7 +295,7 @@ pub(crate) fn check_file_scope(
         local_vars,
         external_vars,
         var_docs: checker.info.var_docs,
-        mapping: checker.info.mapping,
+        mapping: flatten_mapping(checker.info.mapping),
         outgoing_calls,
         result: ScopeTypeResult::File {
             export_types: Arc::new(Mutex::new(seq_exports.iter().cloned().collect())),
@@ -325,8 +326,9 @@ pub(crate) fn single_scope_type_info(ei: &ExprInfo, scope_info: &ScopeTypeInfo) 
     for (decl, docs) in &scope_info.var_docs {
         info.var_docs.insert(decl.clone(), docs.clone());
     }
-    for (span, tys) in &scope_info.mapping {
-        info.mapping.insert(*span, tys.clone());
+    info.mapping.reserve(scope_info.mapping.len());
+    for (span, ty) in &scope_info.mapping {
+        info.mapping.entry(*span).or_default().insert(ty.clone());
     }
 
     match &scope_info.result {
@@ -381,11 +383,9 @@ pub(crate) fn assemble_type_info(
                 .entry(decl.clone())
                 .or_insert_with(|| docs.clone());
         }
-        for (span, tys) in &sinfo.mapping {
-            info.mapping
-                .entry(*span)
-                .or_default()
-                .extend(tys.iter().cloned());
+        info.mapping.reserve(sinfo.mapping.len());
+        for (span, ty) in &sinfo.mapping {
+            info.mapping.entry(*span).or_default().insert(ty.clone());
         }
         if let ScopeTypeResult::Func { sig, .. } = &sinfo.result
             && let Some(body) = ei.scope_index.scopes.get(&sinfo.scope_id)
@@ -704,6 +704,38 @@ impl GlobalScopeDriver {
             return Some(prev.info);
         }
 
+        // 3b. Deduplicate concurrent misses across Rayon/LSP threads without
+        //     risking deadlock (wait-for cycle detection falls back locally).
+        let in_flight_guard = match self.ctx.acquire_in_flight_scope(scope_id.clone()) {
+            InFlightScopeClaim::Claimed(guard) => {
+                // Double-check current cache in case the previous owner just published.
+                if let Some(cached) = self.ctx.current_scope_type(scope_id)
+                    && (!need_fresh_spans || cached.file_revision == ei.revision)
+                {
+                    guard.complete(Some(cached.info.clone()));
+                    self.local_scopes
+                        .insert(scope_id.clone(), cached.info.clone());
+                    return Some(cached.info);
+                }
+                Some(guard)
+            }
+            InFlightScopeClaim::Waited(Some(info)) => {
+                self.local_scopes.insert(scope_id.clone(), info.clone());
+                return Some(info);
+            }
+            InFlightScopeClaim::Waited(None) => {
+                if let Some(cached) = self.ctx.current_scope_type(scope_id)
+                    && (!need_fresh_spans || cached.file_revision == ei.revision)
+                {
+                    self.local_scopes
+                        .insert(scope_id.clone(), cached.info.clone());
+                    return Some(cached.info);
+                }
+                None
+            }
+            InFlightScopeClaim::CycleFallback => None,
+        };
+
         // 4. Cache miss: compute this scope strictly read-only.
         let scope_guard = self.ctx.query_stat(fid, "scope_type_check");
         scope_guard.miss();
@@ -766,6 +798,11 @@ impl GlobalScopeDriver {
             let entry = CachedScopeType::new(ei.revision, body_fp, result.clone());
             self.ctx.publish_scope_type(scope_id.clone(), entry);
             self.local_scopes.insert(scope_id.clone(), result.clone());
+            if let Some(guard) = in_flight_guard {
+                guard.complete(Some(result.clone()));
+            }
+        } else if let Some(guard) = in_flight_guard {
+            guard.complete(None);
         }
 
         Some(result)
@@ -808,7 +845,7 @@ impl GlobalScopeDriver {
             .collect();
 
         let mut func_scopes = FxHashMap::default();
-        if func_ids.len() >= 4 && rayon::current_thread_index().is_none() {
+        if func_ids.len() >= 4 {
             let ctx = self.ctx.clone();
             let ei_clone = ei.clone();
             let checked: Vec<(ScopeId, Arc<ScopeTypeInfo>)> = func_ids
@@ -1067,6 +1104,18 @@ fn simplify_outgoing_calls(
             (callee, simplified)
         })
         .collect()
+}
+
+fn flatten_mapping(
+    mapping: FxHashMap<typst::syntax::Span, FxHashSet<Ty>>,
+) -> Box<[(typst::syntax::Span, Ty)]> {
+    let mut flat = Vec::with_capacity(mapping.len());
+    for (span, tys) in mapping {
+        for ty in tys {
+            flat.push((span, ty));
+        }
+    }
+    flat.into_boxed_slice()
 }
 
 fn partition_scope_vars(

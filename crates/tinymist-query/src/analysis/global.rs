@@ -1101,6 +1101,13 @@ impl SharedContext {
         self.slot.type_checked_files.insert(fid, ()).is_none()
     }
 
+    /// Acquires exclusive in-flight ownership of `scope_id` for the current
+    /// revision, or waits cleanly for the owning thread to finish (unless a
+    /// wait-for cycle is detected, in which case it returns `CycleFallback`).
+    pub(super) fn acquire_in_flight_scope(&self, scope_id: ScopeId) -> InFlightScopeClaim {
+        self.slot.in_flight_scopes.acquire(scope_id)
+    }
+
     /// Demands a single scope (`FileScope` or `FuncScope`) on demand using the
     /// per-scope incremental cache with dependency-interface early-cutoff.
     #[allow(dead_code)]
@@ -1939,6 +1946,137 @@ impl Drop for AnalysisRevLock {
     }
 }
 
+/// Completion slot shared between the thread computing a `ScopeId` and any
+/// concurrent threads waiting on its result.
+struct InFlightScopeSlot {
+    state: std::sync::Mutex<Option<Option<Arc<ScopeTypeInfo>>>>,
+    cv: std::sync::Condvar,
+}
+
+impl InFlightScopeSlot {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(None),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn resolve(&self, result: Option<Arc<ScopeTypeInfo>>) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(result);
+        self.cv.notify_all();
+    }
+
+    fn wait(&self) -> Option<Arc<ScopeTypeInfo>> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.is_none() {
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        guard.clone().flatten()
+    }
+}
+
+#[derive(Default)]
+struct InFlightScopeTable {
+    computing: FxHashMap<ScopeId, (std::thread::ThreadId, Arc<InFlightScopeSlot>)>,
+    /// Functional wait-for graph (`waiter -> owner`), strictly acyclic.
+    waiting_on: FxHashMap<std::thread::ThreadId, std::thread::ThreadId>,
+}
+
+/// Deadlock-free revision-local coordinator deduplicating concurrent per-scope
+/// type checks across Rayon workers and LSP threads.
+#[derive(Default)]
+struct InFlightScopeCoordinator {
+    table: Arc<std::sync::Mutex<InFlightScopeTable>>,
+}
+
+pub(super) enum InFlightScopeClaim {
+    /// Current thread owns computation of `scope_id`; drop/complete wakes waiters.
+    Claimed(InFlightScopeGuard),
+    /// Current thread waited for another thread and received its published result
+    /// (or `None` if the owner could not publish due to an outer cycle).
+    Waited(Option<Arc<ScopeTypeInfo>>),
+    /// Waiting would create a wait-for cycle (mutual recursion across threads);
+    /// caller must compute locally without blocking.
+    CycleFallback,
+}
+
+pub(super) struct InFlightScopeGuard {
+    table: Arc<std::sync::Mutex<InFlightScopeTable>>,
+    scope_id: ScopeId,
+    slot: Arc<InFlightScopeSlot>,
+    completed: bool,
+}
+
+impl InFlightScopeGuard {
+    pub(super) fn complete(mut self, result: Option<Arc<ScopeTypeInfo>>) {
+        self.completed = true;
+        {
+            let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+            table.computing.remove(&self.scope_id);
+        }
+        self.slot.resolve(result);
+    }
+}
+
+impl Drop for InFlightScopeGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            {
+                let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+                table.computing.remove(&self.scope_id);
+            }
+            self.slot.resolve(None);
+        }
+    }
+}
+
+impl InFlightScopeCoordinator {
+    fn acquire(&self, scope_id: ScopeId) -> InFlightScopeClaim {
+        let me = std::thread::current().id();
+        let wait_slot = {
+            let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((owner, slot)) = table.computing.get(&scope_id).cloned() {
+                // Acyclicity check on functional wait-for graph: follow `owner -> ...`.
+                let mut cur = owner;
+                let mut is_cycle = cur == me;
+                while !is_cycle {
+                    if let Some(&next) = table.waiting_on.get(&cur) {
+                        if next == me {
+                            is_cycle = true;
+                        } else {
+                            cur = next;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if is_cycle {
+                    return InFlightScopeClaim::CycleFallback;
+                }
+                table.waiting_on.insert(me, owner);
+                slot
+            } else {
+                let slot = Arc::new(InFlightScopeSlot::new());
+                table.computing.insert(scope_id.clone(), (me, slot.clone()));
+                return InFlightScopeClaim::Claimed(InFlightScopeGuard {
+                    table: self.table.clone(),
+                    scope_id,
+                    slot,
+                    completed: false,
+                });
+            }
+        };
+
+        let waited = wait_slot.wait();
+        {
+            let mut table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+            table.waiting_on.remove(&me);
+        }
+        InFlightScopeClaim::Waited(waited)
+    }
+}
+
 #[derive(Default)]
 struct AnalysisRevSlot {
     revision: usize,
@@ -1947,6 +2085,7 @@ struct AnalysisRevSlot {
     #[allow(dead_code)]
     type_check: IncrCacheMap<u128, Arc<TypeInfo>>,
     scope_types: IncrCacheMap<ScopeId, CachedScopeType>,
+    in_flight_scopes: InFlightScopeCoordinator,
     type_checked_files: FxDashMap<TypstFileId, ()>,
     lint: IncrCacheMap<u128, LintInfo>,
 }
@@ -1960,6 +2099,7 @@ impl AnalysisRevSlot {
             expr_stage: self.expr_stage.crawl(revision),
             type_check: self.type_check.crawl(revision),
             scope_types: self.scope_types.crawl(revision),
+            in_flight_scopes: InFlightScopeCoordinator::default(),
             type_checked_files: FxDashMap::default(),
             lint: self.lint.crawl(revision),
         }

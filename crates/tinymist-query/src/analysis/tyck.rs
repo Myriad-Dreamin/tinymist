@@ -1129,71 +1129,62 @@ impl TypeChecker<'_> {
         vars: &mut FxHashSet<DeclExpr>,
         binders: &mut Vec<Interned<TypeVar>>,
     ) {
-        match ty {
-            Ty::Var(var) => {
-                if vars.insert(var.def.clone()) {
-                    binders.push(var.clone());
-                }
+        let mut stack = vec![ty];
+        let mut seen = FxHashSet::default();
+        while let Some(ty) = stack.pop() {
+            if let Some(id) = ty.interned_id()
+                && !seen.insert(id)
+            {
+                continue;
             }
-            Ty::Param(param) => Self::collect_type_vars(&param.ty, vars, binders),
-            Ty::Union(types) | Ty::Tuple(types) => {
-                for ty in types.iter() {
-                    Self::collect_type_vars(ty, vars, binders);
+            match ty {
+                Ty::Var(var) => {
+                    if vars.insert(var.def.clone()) {
+                        binders.push(var.clone());
+                    }
                 }
-            }
-            Ty::Let(bounds) => {
-                for ty in bounds.lbs.iter().chain(bounds.ubs.iter()) {
-                    Self::collect_type_vars(ty, vars, binders);
+                Ty::Param(param) => stack.push(&param.ty),
+                Ty::Union(types) | Ty::Tuple(types) | Ty::Inter(types) => {
+                    stack.extend(types.iter());
                 }
-            }
-            Ty::Dict(record) => {
-                for ty in record.types.iter() {
-                    Self::collect_type_vars(ty, vars, binders);
+                Ty::Let(bounds) => {
+                    stack.extend(bounds.lbs.iter());
+                    stack.extend(bounds.ubs.iter());
                 }
-            }
-            Ty::Array(elem) => Self::collect_type_vars(elem, vars, binders),
-            Ty::Func(sig) | Ty::Args(sig) | Ty::Pattern(sig) => {
-                for ty in sig.inputs() {
-                    Self::collect_type_vars(ty, vars, binders);
+                Ty::Dict(record) => stack.extend(record.types.iter()),
+                Ty::Array(elem) => stack.push(elem),
+                Ty::Func(sig) | Ty::Args(sig) | Ty::Pattern(sig) => {
+                    stack.extend(sig.inputs());
+                    if let Some(body) = &sig.body {
+                        stack.push(body);
+                    }
                 }
-                if let Some(body) = &sig.body {
-                    Self::collect_type_vars(body, vars, binders);
+                Ty::With(with) => {
+                    stack.push(&with.sig);
+                    stack.extend(with.with.inputs());
+                    if let Some(body) = &with.with.body {
+                        stack.push(body);
+                    }
                 }
-            }
-            Ty::With(with) => {
-                Self::collect_type_vars(&with.sig, vars, binders);
-                for ty in with.with.inputs() {
-                    Self::collect_type_vars(ty, vars, binders);
+                Ty::Select(sel) => stack.push(&sel.ty),
+                Ty::Unary(unary) => stack.push(&unary.lhs),
+                Ty::Neg(inner) => stack.push(inner),
+                Ty::WithRecord(ext) => {
+                    stack.push(&ext.base);
+                    stack.extend(ext.fields.types.iter());
                 }
-                if let Some(body) = &with.with.body {
-                    Self::collect_type_vars(body, vars, binders);
+                Ty::Binary(binary) => {
+                    let [lhs, rhs] = binary.operands();
+                    stack.push(lhs);
+                    stack.push(rhs);
                 }
-            }
-            Ty::Select(sel) => Self::collect_type_vars(&sel.ty, vars, binders),
-            Ty::Unary(unary) => Self::collect_type_vars(&unary.lhs, vars, binders),
-            Ty::Neg(inner) => Self::collect_type_vars(inner, vars, binders),
-            Ty::Inter(types) => {
-                for ty in types.iter() {
-                    Self::collect_type_vars(ty, vars, binders);
+                Ty::If(if_ty) => {
+                    stack.push(&if_ty.cond);
+                    stack.push(&if_ty.then);
+                    stack.push(&if_ty.else_);
                 }
+                Ty::Any | Ty::Boolean(_) | Ty::Builtin(_) | Ty::Value(_) => {}
             }
-            Ty::WithRecord(ext) => {
-                Self::collect_type_vars(&ext.base, vars, binders);
-                for ty in ext.fields.types.iter() {
-                    Self::collect_type_vars(ty, vars, binders);
-                }
-            }
-            Ty::Binary(binary) => {
-                let [lhs, rhs] = binary.operands();
-                Self::collect_type_vars(lhs, vars, binders);
-                Self::collect_type_vars(rhs, vars, binders);
-            }
-            Ty::If(if_ty) => {
-                Self::collect_type_vars(&if_ty.cond, vars, binders);
-                Self::collect_type_vars(&if_ty.then, vars, binders);
-                Self::collect_type_vars(&if_ty.else_, vars, binders);
-            }
-            Ty::Any | Ty::Boolean(_) | Ty::Builtin(_) | Ty::Value(_) => {}
         }
     }
 
@@ -1416,11 +1407,13 @@ impl TypeChecker<'_> {
             _ => self.possible_ever_be(lhs, rhs),
         }
 
-        let mut vars = FxHashSet::default();
-        let mut binders = vec![];
-        Self::collect_type_vars(lhs, &mut vars, &mut binders);
-        for binder in binders {
-            self.live_input_vars.remove(&binder.def);
+        if !self.live_input_vars.is_empty() {
+            let mut vars = FxHashSet::default();
+            let mut binders = vec![];
+            Self::collect_type_vars(lhs, &mut vars, &mut binders);
+            for binder in binders {
+                self.live_input_vars.remove(&binder.def);
+            }
         }
     }
 
@@ -1490,8 +1483,14 @@ impl TypeChecker<'_> {
         const NODE_BUDGET: usize = 4096;
 
         let mut stack = vec![ty];
+        let mut seen = FxHashSet::default();
         let mut visited = 0usize;
         while let Some(ty) = stack.pop() {
+            if let Some(id) = ty.interned_id()
+                && !seen.insert(id)
+            {
+                continue;
+            }
             visited += 1;
             if visited > NODE_BUDGET {
                 return None;
