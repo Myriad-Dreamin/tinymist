@@ -5,14 +5,11 @@ input_file: crates/tinymist-query/src/fixtures/type_check/external_nested_depend
 ---
 "base" = Any
 "make-pair" = (@left) => (@right) => (@left, @right, )
-"left" = Any
-"right" = Any
 "pair-builder" = (@right) => (1, @right, )
 "pair" = (1, "right", )
 "first" = 1
 "second" = "right"
 =====
-0..0 -> @make-pair
 1..29 -> @base
 20..29 -> @make-pair
 36..48 -> @pair-builder

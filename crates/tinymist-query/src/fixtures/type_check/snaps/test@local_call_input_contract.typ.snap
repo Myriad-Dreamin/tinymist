@@ -4,17 +4,17 @@ expression: result
 input_file: crates/tinymist-query/src/fixtures/type_check/local_call_input_contract.typ
 ---
 "value" = Auto
-"values" = ( ⪰ None | (1, 2, ))
-"value" = ( ⪰ None | Type(str))
-"value" = ( ⪰ None | Type(str) | (1, ))
+"values" = None
+"value" = None
+"value" = None
 "make-array" = (@value) => Type(array)
-"value" = Type(int)
+"value" = Any
 "consume-array" = (@values) => @values
-"values" = Type(array)
+"values" = Any
 "use-array" = (@value) => Type(array)
-"value" = Type(int)
+"value" = Any
 "consume-overwrite" = (@values) => @values
-"values" = Type(array)
+"values" = Any
 "normalize" = (("value": @value) => Type(array)).with(..("value": Auto) => any)
 "value" = Type(array)
 "consume-before-overwrite" = (@values) => None
@@ -95,7 +95,7 @@ input_file: crates/tinymist-query/src/fixtures/type_check/local_call_input_contr
 750..762 -> Type(array)
 768..778 -> @normalized
 781..790 -> @normalize
-781..792 -> ( ⪰ Type(array) ⪯ Any & Any)
+781..792 -> ( ⪰ Type(array) ⪯ @values)
 798..806 -> @consumed
 809..833 -> @consume-before-overwrite
 809..841 -> None

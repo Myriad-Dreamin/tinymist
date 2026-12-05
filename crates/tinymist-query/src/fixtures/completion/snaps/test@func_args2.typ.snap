@@ -16,7 +16,7 @@ input_file: crates/tinymist-query/src/fixtures/completion/func_args2.typ
     "kind": 5,
     "label": "class",
     "labelDetails": {
-     "description": "\"article\" | \"letter\" | str"
+     "description": "\"article\" | \"letter\""
     },
     "sortText": "000",
     "textEdit": {

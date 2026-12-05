@@ -51,6 +51,9 @@ pub(crate) struct SolverState {
     pub var_levels: FxHashMap<DeclExpr, u32>,
     /// Generalization level for locally defined functions (`DeclExpr -> outer_level`).
     pub poly_levels: FxHashMap<DeclExpr, u32>,
+    /// Deterministic span-free 36-bit scope tag preventing `DefId` collisions
+    /// across scopes when assembling a compatibility `TypeInfo`.
+    pub scope_fresh_tag: u64,
     /// Monotonic counter for deterministic solver-fresh variables.
     pub fresh_counter: u64,
     /// Coinductive cache of already-processed `(lhs, rhs)` constraints.
@@ -76,7 +79,9 @@ impl TypeChecker<'_> {
         name: impl Into<Interned<str>>,
         level: u32,
     ) -> Interned<TypeVar> {
-        let id = SOLVER_FRESH_ID_BASE + self.solver.fresh_counter;
+        let id = SOLVER_FRESH_ID_BASE
+            | ((self.solver.scope_fresh_tag & ((1u64 << 36) - 1)) << 24)
+            | (self.solver.fresh_counter & ((1u64 << 24) - 1));
         self.solver.fresh_counter += 1;
 
         let def: DeclExpr = Decl::generated(DefId(id)).into();
@@ -433,36 +438,64 @@ impl TypeChecker<'_> {
         let mut v_pos_hints = ValueHints::empty();
         let mut w_neg_hints = ValueHints::empty();
 
+        let v_ro = self.readonly_vars.contains(&v.def);
+        let w_ro = self.readonly_vars.contains(&w.def);
+
         if let Some(v_entry) = self.info.vars.get(&v.def) {
-            let mut vb = v_entry.bounds.bounds().write();
-            if vb.ubs.size() < max_bounds {
-                vb.ubs.insert_mut(Ty::Var(w.clone()));
-            }
-            v_pos_hints = vb.hints.pos.clone();
-            for lb in vb.lbs.iter() {
-                if !matches!(lb, Ty::Var(_)) {
-                    v_concrete_lbs.push(lb.clone());
+            if v_ro {
+                let vb = v_entry.bounds.bounds().read();
+                v_pos_hints = vb.hints.pos.clone();
+                for lb in vb.lbs.iter() {
+                    if !matches!(lb, Ty::Var(_)) {
+                        v_concrete_lbs.push(lb.clone());
+                    }
+                }
+            } else {
+                let mut vb = v_entry.bounds.bounds().write();
+                if vb.ubs.size() < max_bounds {
+                    vb.ubs.insert_mut(Ty::Var(w.clone()));
+                }
+                v_pos_hints = vb.hints.pos.clone();
+                for lb in vb.lbs.iter() {
+                    if !matches!(lb, Ty::Var(_)) {
+                        v_concrete_lbs.push(lb.clone());
+                    }
                 }
             }
         }
-        self.record_input_upper_bound(&v.def, Ty::Var(w.clone()));
+        if !v_ro {
+            self.record_input_upper_bound(&v.def, Ty::Var(w.clone()));
+        }
 
         if let Some(w_entry) = self.info.vars.get(&w.def) {
-            let mut wb = w_entry.bounds.bounds().write();
-            if wb.lbs.size() < max_bounds {
-                wb.lbs.insert_mut(Ty::Var(v.clone()));
-            }
-            wb.hints.pos.join_mut(&v_pos_hints);
-            w_neg_hints = wb.hints.neg.clone();
-            for ub in wb.ubs.iter() {
-                if !matches!(ub, Ty::Var(_)) {
-                    w_concrete_ubs.push(ub.clone());
+            if w_ro {
+                let wb = w_entry.bounds.bounds().read();
+                w_neg_hints = wb.hints.neg.clone();
+                for ub in wb.ubs.iter() {
+                    if !matches!(ub, Ty::Var(_)) {
+                        w_concrete_ubs.push(ub.clone());
+                    }
+                }
+            } else {
+                let mut wb = w_entry.bounds.bounds().write();
+                if wb.lbs.size() < max_bounds {
+                    wb.lbs.insert_mut(Ty::Var(v.clone()));
+                }
+                wb.hints.pos.join_mut(&v_pos_hints);
+                w_neg_hints = wb.hints.neg.clone();
+                for ub in wb.ubs.iter() {
+                    if !matches!(ub, Ty::Var(_)) {
+                        w_concrete_ubs.push(ub.clone());
+                    }
                 }
             }
         }
-        self.record_input_lower_bound(&w.def, Ty::Var(v.clone()));
+        if !w_ro {
+            self.record_input_lower_bound(&w.def, Ty::Var(v.clone()));
+        }
 
-        if !w_neg_hints.is_empty()
+        if !v_ro
+            && !w_neg_hints.is_empty()
             && let Some(v_entry) = self.info.vars.get(&v.def)
         {
             v_entry
@@ -559,22 +592,30 @@ impl TypeChecker<'_> {
             return;
         }
 
+        let v_ro = self.readonly_vars.contains(&v.def);
         let max_bounds = self.solver.budget.max_var_bounds;
         let lbs_snapshot: Vec<Ty> = {
             let w = self.info.vars.get(&v.def).unwrap();
-            let mut wb = w.bounds.bounds().write();
-            if let Ty::Value(ins) = &rhs {
-                wb.hints.neg.join_one_mut(ins.clone());
-            }
-            let inserted = !wb.ubs.contains(&rhs) && wb.ubs.size() < max_bounds;
-            if inserted {
-                wb.ubs.insert_mut(rhs.clone());
+            if v_ro {
+                let wb = w.bounds.bounds().read();
                 wb.lbs.iter().cloned().collect()
             } else {
-                Vec::new()
+                let mut wb = w.bounds.bounds().write();
+                if let Ty::Value(ins) = &rhs {
+                    wb.hints.neg.join_one_mut(ins.clone());
+                }
+                let inserted = !wb.ubs.contains(&rhs) && wb.ubs.size() < max_bounds;
+                if inserted {
+                    wb.ubs.insert_mut(rhs.clone());
+                    wb.lbs.iter().cloned().collect()
+                } else {
+                    Vec::new()
+                }
             }
         };
-        self.record_input_upper_bound(&v.def, rhs.clone());
+        if !v_ro {
+            self.record_input_upper_bound(&v.def, rhs.clone());
+        }
 
         for lb in lbs_snapshot {
             self.constrain_ml(&lb, &rhs);
@@ -605,25 +646,34 @@ impl TypeChecker<'_> {
             _ => None,
         };
 
+        let v_ro = self.readonly_vars.contains(&v.def);
         let max_bounds = self.solver.budget.max_var_bounds;
         let (bound, ubs_snapshot) = {
             let w = self.info.vars.get(&v.def).unwrap();
             let bound = self.weaken_constraint(&lhs, &w.bounds);
-            crate::log_debug_ct!("constrain var {v:?} ⪰ {bound:?}");
-            let mut wb = w.bounds.bounds().write();
-            if let Some(ins) = pos_hint {
-                wb.hints.pos.join_one_mut(ins);
-            }
-            let inserted = !wb.lbs.contains(&bound) && wb.lbs.size() < max_bounds;
-            let ubs = if inserted {
-                wb.lbs.insert_mut(bound.clone());
-                wb.ubs.iter().cloned().collect()
+            if v_ro {
+                let wb = w.bounds.bounds().read();
+                let ubs = wb.ubs.iter().cloned().collect();
+                (bound, ubs)
             } else {
-                Vec::new()
-            };
-            (bound, ubs)
+                crate::log_debug_ct!("constrain var {v:?} ⪰ {bound:?}");
+                let mut wb = w.bounds.bounds().write();
+                if let Some(ins) = pos_hint {
+                    wb.hints.pos.join_one_mut(ins);
+                }
+                let inserted = !wb.lbs.contains(&bound) && wb.lbs.size() < max_bounds;
+                let ubs = if inserted {
+                    wb.lbs.insert_mut(bound.clone());
+                    wb.ubs.iter().cloned().collect()
+                } else {
+                    Vec::new()
+                };
+                (bound, ubs)
+            }
         };
-        self.record_input_lower_bound(&v.def, bound.clone());
+        if !v_ro {
+            self.record_input_lower_bound(&v.def, bound.clone());
+        }
 
         for ub in ubs_snapshot {
             self.constrain_ml(&bound, &ub);
@@ -849,7 +899,10 @@ impl TypeChecker<'_> {
             Ty::Any | Ty::Boolean(_) | Ty::Builtin(_) | Ty::Value(_) => ty.clone(),
             Ty::Var(v) => {
                 let lv = self.var_level(&v.def);
-                if lv <= target_level || !self.info.vars.contains_key(&v.def) {
+                if lv <= target_level
+                    || self.readonly_vars.contains(&v.def)
+                    || !self.info.vars.contains_key(&v.def)
+                {
                     return ty.clone();
                 }
                 if let Some(existing) = cache.get(&(v.def.clone(), pol)) {
@@ -1604,11 +1657,6 @@ impl TypeChecker<'_> {
         let mut fresh_vars = Vec::with_capacity(scheme.vars.len());
         for sv in &scheme.vars {
             let fv = self.fresh_var(sv.name.clone(), target_level);
-            if sv.is_weak
-                && let Some(entry) = self.info.vars.get_mut(&fv.def)
-            {
-                entry.weaken();
-            }
             if !sv.hints.is_empty()
                 && let Some(entry) = self.info.vars.get(&fv.def)
             {
@@ -1623,8 +1671,8 @@ impl TypeChecker<'_> {
         }
 
         let mut memo = FxHashMap::default();
-        for (sv, fv) in fresh_vars {
-            let fv_ty = Ty::Var(fv);
+        for (sv, fv) in &fresh_vars {
+            let fv_ty = Ty::Var(fv.clone());
             for lb in &sv.lbs {
                 let lb_sub = Self::subst_scheme_vars(lb, &subst, &mut memo, 0);
                 self.constrain_ml(&lb_sub, &fv_ty);
@@ -1632,6 +1680,18 @@ impl TypeChecker<'_> {
             for ub in &sv.ubs {
                 let ub_sub = Self::subst_scheme_vars(ub, &subst, &mut memo, 0);
                 self.constrain_ml(&fv_ty, &ub_sub);
+            }
+        }
+
+        // Weaken fresh parameter vars AFTER replaying the scheme's own internal
+        // bounds (matching `check_func`, which weakens inputs after checking the
+        // body so literal contracts like `"article" | "letter"` or `9999` survive
+        // intact while later caller arguments still widen normally).
+        for (sv, fv) in fresh_vars {
+            if sv.is_weak
+                && let Some(entry) = self.info.vars.get_mut(&fv.def)
+            {
+                entry.weaken();
             }
         }
 

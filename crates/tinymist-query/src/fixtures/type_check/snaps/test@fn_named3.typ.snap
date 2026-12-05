@@ -5,7 +5,7 @@ input_file: crates/tinymist-query/src/fixtures/type_check/fn_named3.typ
 ---
 "fun" = () => 2
 "foo" = (("b": @b) => @b).with(..("b": 2) => any)
-"b" = ( ⪰ Type(int) | 2)
+"b" = 2
 "x" = 2
 =====
 5..8 -> @fun

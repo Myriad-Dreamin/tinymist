@@ -5,11 +5,9 @@ input_file: crates/tinymist-query/src/fixtures/type_check/external.typ
 ---
 "base" = Any
 "bad-instantiate" = (@x) => TypeBinary { operands: (TypeBinary { operands: (TypeBinary { operands: (@x, None), op: Add }, None), op: Add }, None), op: Add }
-"x" = Any
 "prefix" = (("title": @title) => TypeBinary { operands: (TypeBinary { operands: (TypeBinary { operands: (@title, None), op: Add }, None), op: Add }, None), op: Add }).with(..("title": None) => any)
 "title" = None
 =====
-0..0 -> @bad-instantiate
 1..21 -> @base
 27..33 -> @prefix
 34..39 -> @title

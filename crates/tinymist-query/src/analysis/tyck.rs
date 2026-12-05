@@ -11,13 +11,14 @@ use super::{
 };
 use crate::{
     docs::UntypedDefDocs,
-    syntax::{Decl, DeclExpr, Expr, ExprInfo, UnaryOp},
+    syntax::{Decl, DeclExpr, Expr, ExprInfo, ScopeId, UnaryOp},
     ty::*,
 };
 
 mod apply;
 mod docs;
 mod flow;
+mod scope;
 mod select;
 mod solver;
 mod syntax;
@@ -126,22 +127,9 @@ impl TypeEnv {
             return self.results;
         }
 
-        // This mirrors dependency-first DFS while remaining independent of
-        // which worker requested the component. Every member writes to the
-        // same pre-created component variables, and no member reads another
-        // member's TypeInfo candidate.
-        for fid in members.iter().rev() {
-            let ei = self
-                .exprs
-                .get(fid)
-                .unwrap_or_else(|| panic!("component expression batch is missing {fid:?}"))
-                .clone();
-            let guard = self.ctx.query_stat(*fid, "type_check");
-            guard.miss();
-            let type_info = type_check(ei, &mut self);
-            self.results.insert(*fid, type_info);
-        }
-
+        // Run the per-scope read-only type checker across the component.
+        let checked = scope::check_component_with_scopes(&mut self, members);
+        self.results.extend(checked);
         self.results
     }
 }
@@ -158,6 +146,7 @@ pub(super) fn type_check_component(
 }
 
 /// Type checking at the source unit level.
+#[allow(dead_code)]
 #[typst_macros::time(span = ei.source.root().span())]
 fn type_check(ei: ExprInfo, env: &mut TypeEnv) -> Arc<TypeInfo> {
     let ctx = env.ctx.clone();
@@ -173,7 +162,7 @@ fn type_check(ei: ExprInfo, env: &mut TypeEnv) -> Arc<TypeInfo> {
         ctx,
         ei,
         info,
-        env,
+        env: Some(env),
         call_cache: Default::default(),
         module_exports: Default::default(),
         checking_module_exports: Default::default(),
@@ -182,6 +171,11 @@ fn type_check(ei: ExprInfo, env: &mut TypeEnv) -> Arc<TypeInfo> {
         input_contract_bounds: Default::default(),
         solver: SolverState::default(),
         flow_env: Default::default(),
+        scope_oracle: None,
+        current_scope: None,
+        readonly_vars: Default::default(),
+        recorded_deps: Default::default(),
+        outgoing_calls: Default::default(),
     };
 
     let type_check_start = tinymist_std::time::Instant::now();
@@ -238,7 +232,19 @@ pub(crate) struct TypeChecker<'a> {
     solver: SolverState,
     flow_env: NarrowMap,
 
-    env: &'a mut TypeEnv,
+    /// Read-only oracle for per-scope checking (`Some` = strict per-scope mode).
+    scope_oracle: Option<&'a mut dyn ScopeOracle>,
+    /// Current scope being checked in per-scope mode.
+    current_scope: Option<ScopeId>,
+    /// Foreign variables whose local mirrors in `self.info.vars` are strictly
+    /// read-only and must never be mutated by this scope's solver.
+    readonly_vars: FxHashSet<DeclExpr>,
+    /// Dependencies queried via `scope_oracle` (`dep_decl -> interface_hash`).
+    recorded_deps: FxHashMap<DeclExpr, u128>,
+    /// Outgoing call arguments observed inside this scope (`callee -> args`).
+    outgoing_calls: FxHashMap<DeclExpr, Vec<Interned<ArgsTy>>>,
+
+    env: Option<&'a mut TypeEnv>,
 }
 
 impl TyCtx for TypeChecker<'_> {
@@ -284,10 +290,33 @@ impl TyCtxMut for TypeChecker<'_> {
             return None;
         }
 
-        let result = self
-            .env
-            .expr_info(self.ei.fid, fid)
-            .and_then(|ei| ei.exports.get(name).map(|expr| self.check(expr)));
+        let result = if self.scope_oracle.is_some() {
+            let found = self
+                .scope_oracle
+                .as_deref_mut()
+                .unwrap()
+                .module_export(fid, name);
+            found.map(|(opt_decl, ty, hash)| {
+                if let Some(target) = opt_decl {
+                    if matches!(target.as_ref(), Decl::Module(_)) {
+                        Ty::Builtin(BuiltinTy::Module(target))
+                    } else {
+                        Ty::Var(self.get_var(&target))
+                    }
+                } else {
+                    self.recorded_deps
+                        .entry(Decl::module(fid).into())
+                        .or_insert(hash);
+                    ty
+                }
+            })
+        } else if let Some(env) = self.env.as_deref_mut() {
+            env.expr_info(self.ei.fid, fid)
+                .and_then(|ei| ei.exports.get(name).cloned())
+                .map(|expr| self.check(&expr))
+        } else {
+            None
+        };
 
         self.checking_module_exports.remove(&key);
         self.module_exports.insert(key, result.clone());
@@ -316,12 +345,102 @@ impl TypeChecker<'_> {
         var
     }
 
+    pub(super) fn is_foreign_decl(&self, decl: &DeclExpr) -> bool {
+        let Some(cur_scope) = &self.current_scope else {
+            return false;
+        };
+        if matches!(
+            decl.as_ref(),
+            Decl::Generated(_) | Decl::Docs(_) | Decl::Pattern(_) | Decl::Module(_)
+        ) {
+            return false;
+        }
+        let Some(dfid) = decl.file_id() else {
+            return false;
+        };
+        if !Self::same_file_id(dfid, self.ei.fid) {
+            return true;
+        }
+        match self.ei.scope_index.decl_to_scope.get(decl) {
+            Some(owner) => owner != cur_scope,
+            None => false,
+        }
+    }
+
     fn get_var(&mut self, decl: &DeclExpr) -> Interned<TypeVar> {
         crate::log_debug_ct!("get_var {decl:?}");
+        if self.scope_oracle.is_some() {
+            let is_foreign = self.is_foreign_decl(decl);
+            if let Some(existing) = self.info.vars.get(decl) {
+                let var = existing.var.clone();
+                if !is_foreign {
+                    let s = decl.span();
+                    if !s.is_detached() {
+                        TypeInfo::witness_(s, Ty::Var(var.clone()), &mut self.info.mapping);
+                    }
+                }
+                return var;
+            }
+
+            let name = decl.name().clone();
+            let mut init = DynTypeBounds::default();
+            let mut imported_docs = None;
+
+            if is_foreign {
+                self.readonly_vars.insert(decl.clone());
+                let (opt_scheme, opt_binding, opt_docs) = {
+                    let oracle = self.scope_oracle.as_deref_mut().unwrap();
+                    let opt_scheme = oracle.scheme_of(decl);
+                    let opt_binding = if opt_scheme.is_none() {
+                        oracle.binding_type_of(decl)
+                    } else {
+                        None
+                    };
+                    let opt_docs = oracle.var_docs_of(decl);
+                    (opt_scheme, opt_binding, opt_docs)
+                };
+                imported_docs = opt_docs;
+                if let Some((scheme, hash)) = opt_scheme {
+                    self.recorded_deps.entry(decl.clone()).or_insert(hash);
+                    self.info.cache_scheme(decl.clone(), scheme.clone());
+                    let inst = self.instantiate_scheme(&scheme, 0);
+                    init.lbs.insert_mut(inst);
+                } else if let Some((ty, hash)) = opt_binding {
+                    self.recorded_deps.entry(decl.clone()).or_insert(hash);
+                    init.lbs.insert_mut(ty);
+                }
+            }
+
+            let bounds = TypeVarBounds::new(
+                TypeVar {
+                    name,
+                    def: decl.clone(),
+                },
+                init,
+            );
+            let var = bounds.var.clone();
+            self.info.vars.insert(decl.clone(), bounds);
+
+            if !is_foreign {
+                self.record_var_level(decl, self.solver.current_level);
+                let s = decl.span();
+                if !s.is_detached() {
+                    TypeInfo::witness_(s, Ty::Var(var.clone()), &mut self.info.mapping);
+                }
+            }
+            if let Some(docs) = imported_docs {
+                self.info.var_docs.entry(decl.clone()).or_insert(docs);
+            }
+            return var;
+        }
+
         let mut imported_docs = None;
         let mut imported_input_bounds = vec![];
         let mut imported_scheme_source = None;
-        let component_var = self.env.component_var(decl);
+        let component_var = self
+            .env
+            .as_deref_mut()
+            .and_then(|env| env.component_var(decl));
         let var = match self.info.vars.entry(decl.clone()) {
             Entry::Occupied(entry) => entry.get().var.clone(),
             Entry::Vacant(entry) => {
@@ -331,7 +450,10 @@ impl TypeChecker<'_> {
                     var
                 } else {
                     let name = decl.name().clone();
-                    let init = Self::external_var_bounds(self.env, self.ei.fid, decl, &name)
+                    let init = self
+                        .env
+                        .as_deref_mut()
+                        .and_then(|env| Self::external_var_bounds(env, self.ei.fid, decl, &name))
                         .map(|(bounds, docs, input_bounds, scheme_source)| {
                             imported_docs = docs;
                             imported_input_bounds = input_bounds;
@@ -377,13 +499,6 @@ impl TypeChecker<'_> {
 
         let s = decl.span();
         if !s.is_detached() {
-            // todo: record decl types
-            // let should_record = matches!(root.kind(), SyntaxKind::FuncCall).then(||
-            // root.span());
-            // if let Some(s) = should_record {
-            //     self.info.witness_at_least(s, w.clone());
-            // }
-
             TypeInfo::witness_(s, Ty::Var(var.clone()), &mut self.info.mapping);
         }
         var
@@ -879,6 +994,7 @@ impl TypeChecker<'_> {
             // `binder <: w` before `binder` was overwritten must now point back to `fresh_var`.
             for ub in fresh_ubs {
                 if let Ty::Var(w) = ub
+                    && !self.readonly_vars.contains(&w.def)
                     && let Some(w_entry) = self.info.vars.get(&w.def)
                 {
                     let mut wb = w_entry.bounds.bounds().write();
@@ -915,7 +1031,9 @@ impl TypeChecker<'_> {
                 );
             }
             for sibling in sibling_defs {
-                if self.overwritten_vars.contains(&sibling.def) {
+                if self.overwritten_vars.contains(&sibling.def)
+                    || self.readonly_vars.contains(&sibling.def)
+                {
                     continue;
                 }
                 if let Some(entry) = self.info.vars.get(&sibling.def) {
@@ -1293,7 +1411,7 @@ impl TypeChecker<'_> {
     }
 
     fn assign_var(&mut self, var: &Interned<TypeVar>, rhs: &Ty) -> bool {
-        if !Self::assignment_rhs_overwrites(rhs) {
+        if self.readonly_vars.contains(&var.def) || !Self::assignment_rhs_overwrites(rhs) {
             return false;
         }
 
@@ -1440,8 +1558,11 @@ impl TypeChecker<'_> {
     fn weaken(&mut self, v: &Ty) {
         match v {
             Ty::Var(v) => {
-                let w = self.info.vars.get_mut(&v.def).unwrap();
-                w.weaken();
+                if !self.readonly_vars.contains(&v.def)
+                    && let Some(w) = self.info.vars.get_mut(&v.def)
+                {
+                    w.weaken();
+                }
             }
             Ty::Any | Ty::Boolean(_) | Ty::Builtin(_) | Ty::Value(_) => {}
             Ty::Param(v) => {

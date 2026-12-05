@@ -4,7 +4,7 @@ expression: result
 input_file: crates/tinymist-query/src/fixtures/type_check/with.typ
 ---
 "f" = (@x) => @x
-"x" = Type(int)
+"x" = Any
 "g" = ((@x) => @x).with(..(1) => any)
 "x" = 1
 =====

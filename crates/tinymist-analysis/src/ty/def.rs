@@ -1604,6 +1604,13 @@ impl TyCtx for TypeInfo {
 }
 
 impl TypeInfo {
+    /// Inserts a pre-built [`super::scheme::PolyScheme`] directly into the
+    /// per-declaration cache (used by per-scope checking when importing
+    /// immutable schemes from [`super::scope::ScopeOracle`]).
+    pub fn cache_scheme(&self, decl: DeclExpr, scheme: Arc<super::scheme::PolyScheme>) {
+        self.export_schemes.lock().insert(decl, Some(scheme));
+    }
+
     /// Lazily resolves or builds the compact [`super::scheme::PolyScheme`] for
     /// `decl`, caching the result per declaration so uncalled functions and
     /// unused exports never pay `PolyScheme::build` cost.

@@ -4,7 +4,7 @@ expression: result
 input_file: crates/tinymist-query/src/fixtures/type_check/multi_return_panic.typ
 ---
 "choose" = (@flag) => ("ok" | (1, 2, ))
-"flag" = ( ⪰ Type(str) | "string" | "tuple")
+"flag" = ( ⪰ "string" | "tuple")
 "tuple" = ("ok" | (1, 2, ))
 "string" = ("ok" | (1, 2, ))
 =====

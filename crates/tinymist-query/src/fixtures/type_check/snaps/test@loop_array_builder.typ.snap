@@ -9,21 +9,21 @@ input_file: crates/tinymist-query/src/fixtures/type_check/loop_array_builder.typ
 "collected" = 1
 "direct-collected" = 1
 "collect-rest" = (...: @items) => (None, TypeUnary { lhs: Array<TypeUnary { lhs: @items, op: ElementOf }>, op: Spread }, )
-"items" = ( ⪰ Args | &(("x") => any))
-"result" = Array<"x">
-"item" = "x"
+"items" = Args
+"result" = Array<TypeUnary { lhs: Args, op: ElementOf }>
+"item" = TypeUnary { lhs: Args, op: ElementOf }
 "rest-collected" = "x"
 "positional-via-binding" = (...: @items) => (TypeUnary { lhs: @items, op: Spread }, )
-"items" = ( ⪰ Args | &(("a", 2) => any))
-"positional" = ( ⪰ Args | &(("a", 2) => any)).pos
+"items" = Args
+"positional" = Args.pos
 "rebound-pos" = ("a", 2, )
 "collect-annotated-rest" = (...: @items) => (None, TypeUnary { lhs: Array<TypeUnary { lhs: @items, op: ElementOf }>, op: Spread }, )
-"items" = ( ⪰ Args | &(("y") => any))
-"result" = Array<"y">
-"item" = "y"
+"items" = Args
+"result" = Array<TypeUnary { lhs: Args, op: ElementOf }>
+"item" = TypeUnary { lhs: Args, op: ElementOf }
 "annotated-collected" = "y"
 "collect-reassigned" = (...: @items) => (None, TypeUnary { lhs: Array<(1, 2, 0, )>, op: Spread }, )
-"items" = ( ⪰ Args | &(("z") => any))
+"items" = Args
 "result" = Array<(1, 2, 0, )>
 "item" = (1, 2, 0, )
 "reassigned-collected" = (1, 2, 0, )

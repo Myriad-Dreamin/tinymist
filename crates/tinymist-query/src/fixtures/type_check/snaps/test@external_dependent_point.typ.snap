@@ -4,17 +4,11 @@ expression: result
 input_file: crates/tinymist-query/src/fixtures/type_check/external_dependent_point.typ
 ---
 "base" = Any
-"coordinate-resolve" = (@ctx, @p) => (None, @p, )
-"ctx" = Any
-"p" = Any
-"resolve-point" = (@ctx, @p) => @p
-"ctx" = Any
-"p" = Any
+"coordinate-resolve" = (Any, @p) => (None, @p, )
+"resolve-point" = (Any, @p) => @p
 "point" = (1, 2, 3, )
 "first" = 1
 =====
-0..0 -> @resolve-point
-0..0 -> @coordinate-resolve
 1..21 -> @base
 28..33 -> @point
 36..49 -> @resolve-point

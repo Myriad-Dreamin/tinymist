@@ -124,33 +124,37 @@ impl TypeChecker<'_> {
 
         for child in exprs.iter() {
             let child_ty = self.check(child);
-            // Early-exit guard narrowing: if one branch of an `if` terminates
-            // (`return` / `panic` / `break` / `continue`), narrow subsequent
-            // statements in this block with the surviving branch's predicate.
-            if let Expr::Conditional(if_expr) = child
-                && let Ty::If(if_ty) = &child_ty
-            {
-                let then_term = Joiner::split_control(if_ty.then.as_ref().clone()).terminal;
-                let else_term = Joiner::split_control(if_ty.else_.as_ref().clone()).terminal;
-                if then_term != else_term {
-                    let bn = self.extract_branch_narrowing(&if_expr.cond);
-                    if then_term {
-                        self.apply_narrowing(bn.else_env);
-                    } else {
-                        self.apply_narrowing(bn.then_env);
-                    }
-                }
-            } else {
-                let assert_narrow = self.extract_assert_narrowing(child);
-                if !assert_narrow.is_empty() {
-                    self.apply_narrowing(assert_narrow);
-                }
-            }
+            self.apply_block_narrowing(child, &child_ty);
             joiner.join(child_ty);
         }
 
         self.flow_env = saved_flow;
         joiner.finalize()
+    }
+
+    pub(super) fn apply_block_narrowing(&mut self, child: &Expr, child_ty: &Ty) {
+        // Early-exit guard narrowing: if one branch of an `if` terminates
+        // (`return` / `panic` / `break` / `continue`), narrow subsequent
+        // statements in this block with the surviving branch's predicate.
+        if let Expr::Conditional(if_expr) = child
+            && let Ty::If(if_ty) = child_ty
+        {
+            let then_term = Joiner::split_control(if_ty.then.as_ref().clone()).terminal;
+            let else_term = Joiner::split_control(if_ty.else_.as_ref().clone()).terminal;
+            if then_term != else_term {
+                let bn = self.extract_branch_narrowing(&if_expr.cond);
+                if then_term {
+                    self.apply_narrowing(bn.else_env);
+                } else {
+                    self.apply_narrowing(bn.then_env);
+                }
+            }
+        } else {
+            let assert_narrow = self.extract_assert_narrowing(child);
+            if !assert_narrow.is_empty() {
+                self.apply_narrowing(assert_narrow);
+            }
+        }
     }
 
     fn check_array(&mut self, arr_span: Span, elems: &[ArgExpr]) -> Ty {
@@ -675,28 +679,51 @@ impl TypeChecker<'_> {
                 worker.matched_any = poly_worker.matched_any;
                 worker.resultant = poly_worker.resultant;
 
-                // Preserve call-site witnessing on the original callee AND same-file
-                // caller flow into local helper parameters (without polluting the
-                // already-frozen PolyScheme).
-                let is_same_file = fn_decl
-                    .file_id()
-                    .is_some_and(|fid| Self::same_file_id(fid, worker.base.ei.fid));
-                if is_same_file {
-                    let mut local_worker = ApplyTypeChecker {
-                        base: worker.base,
-                        call_site: apply.callee.span(),
-                        call_raw_for_with: Some(callee.clone()),
-                        resultant: vec![],
-                        matched_any: false,
-                    };
-                    callee.call(&args, true, &mut local_worker);
-                } else {
+                // In per-scope read-only mode, record outgoing call arguments
+                // for read-only LSP overlays and NEVER mutate foreign callees.
+                if worker.base.scope_oracle.is_some() && worker.base.is_foreign_decl(&fn_decl) {
+                    let entry = worker
+                        .base
+                        .outgoing_calls
+                        .entry(fn_decl.clone())
+                        .or_default();
+                    if entry.len() < super::scope::MAX_OUTGOING_CALLS_PER_CALLEE {
+                        entry.push(args.clone());
+                    }
                     worker
                         .base
                         .info
                         .witness_at_least(apply.callee.span(), callee.clone());
+                } else {
+                    // Legacy mode: preserve same-file caller flow into local helpers.
+                    let is_same_file = fn_decl
+                        .file_id()
+                        .is_some_and(|fid| Self::same_file_id(fid, worker.base.ei.fid));
+                    if is_same_file {
+                        let mut local_worker = ApplyTypeChecker {
+                            base: worker.base,
+                            call_site: apply.callee.span(),
+                            call_raw_for_with: Some(callee.clone()),
+                            resultant: vec![],
+                            matched_any: false,
+                        };
+                        callee.call(&args, true, &mut local_worker);
+                    } else {
+                        worker
+                            .base
+                            .info
+                            .witness_at_least(apply.callee.span(), callee.clone());
+                    }
                 }
             } else {
+                if worker.base.scope_oracle.is_some()
+                    && let Some(fn_decl) = Self::extract_callee_func_decl(&callee)
+                {
+                    let entry = worker.base.outgoing_calls.entry(fn_decl).or_default();
+                    if entry.len() < super::scope::MAX_OUTGOING_CALLS_PER_CALLEE {
+                        entry.push(args.clone());
+                    }
+                }
                 callee.call(&args, true, &mut worker);
             }
             let matched_any = worker.matched_any;
@@ -825,10 +852,21 @@ impl TypeChecker<'_> {
         self.summarize_array_push(receiver, elem);
     }
 
+    fn extract_callee_func_decl(callee: &Ty) -> Option<DeclExpr> {
+        match callee {
+            Ty::Var(v) if matches!(v.def.as_ref(), Decl::Func(..)) => Some(v.def.clone()),
+            Ty::Union(items) => items.iter().find_map(Self::extract_callee_func_decl),
+            _ => None,
+        }
+    }
+
     fn summarize_array_push(&mut self, receiver: Ty, elem: Ty) {
         let Ty::Var(var) = receiver else {
             return;
         };
+        if self.readonly_vars.contains(&var.def) {
+            return;
+        }
         let elem = self.shallow_lower_bound(elem);
         let Some(bounds) = self.info.vars.get_mut(&var.def) else {
             return;
@@ -897,7 +935,7 @@ impl TypeChecker<'_> {
         }
     }
 
-    fn check_func(&mut self, func: &Interned<FuncExpr>) -> Ty {
+    pub(super) fn check_func(&mut self, func: &Interned<FuncExpr>) -> Ty {
         let def_id = func.decl.clone();
         let outer_level = self.solver.current_level;
         let var = Ty::Var(self.get_var(&def_id));

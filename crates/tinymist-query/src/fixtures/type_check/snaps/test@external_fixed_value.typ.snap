@@ -8,7 +8,6 @@ input_file: crates/tinymist-query/src/fixtures/type_check/external_fixed_value.t
 "copied" = (1, 2, )
 "first" = 1
 =====
-0..0 -> @fixed
 1..25 -> @base
 20..25 -> @fixed
 32..38 -> @copied

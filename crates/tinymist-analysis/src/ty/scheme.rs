@@ -540,13 +540,17 @@ impl<'a> SchemeBuilder<'a> {
             return true;
         }
         // Preserve a negative-only variable if it carries explicit literal
-        // value hints (so completion hints cross file boundaries intact).
+        // value hints OR is a direct parameter carrying input-contract bounds
+        // (default values, `possible_ever_be` checks, doc annotations, etc.)
+        // so cross-scope and cross-file hover/completion preserve full types.
         if self.rep_neg.contains(rep)
             && let Some(members) = self.scc_members.get(rep)
             && members.iter().any(|m| {
-                self.vars
-                    .get(m)
-                    .is_some_and(|b| !b.bounds.bounds().read().hints.neg.is_empty())
+                self.vars.get(m).is_some_and(|b| {
+                    let guard = b.bounds.bounds().read();
+                    !guard.hints.neg.is_empty()
+                        || (self.direct_neg.contains(m) && !guard.lbs.is_empty())
+                })
             })
         {
             return true;

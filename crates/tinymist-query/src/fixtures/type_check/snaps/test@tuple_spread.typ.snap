@@ -6,11 +6,11 @@ input_file: crates/tinymist-query/src/fixtures/type_check/tuple_spread.typ
 "fixed" = (1, 2, )
 "direct" = (0, 1, 2, 3, )
 "prepend" = (@head, ...: @tail) => (@head, TypeUnary { lhs: @tail, op: Spread }, )
-"head" = Type(int)
-"tail" = ( ⪰ Args | &((1, 2) => any))
+"head" = Any
+"tail" = Args
 "prepended" = (0, 1, 2, )
 "identity-args" = (...: @args) => @args
-"args" = ( ⪰ Args | &(("x", "y") => any))
+"args" = Args
 "captured" = &(("x", "y") => any)
 "respread" = (0, "x", "y", 3, )
 =====

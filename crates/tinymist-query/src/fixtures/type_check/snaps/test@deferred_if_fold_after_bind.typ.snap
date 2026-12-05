@@ -4,8 +4,8 @@ expression: result
 input_file: crates/tinymist-query/src/fixtures/type_check/deferred_if_fold_after_bind.typ
 ---
 "make-path" = (("mode": @mode) => {"close": TypeBinary { operands: (@mode, "OPEN"), op: Neq }}).with(..("mode": "OPEN") => any)
-"mode" = ( ⪰ Type(str) | "OPEN")
-"close" = TypeBinary { operands: (( ⪰ Type(str) | "OPEN"), "OPEN"), op: Neq }
+"mode" = "OPEN"
+"close" = TypeBinary { operands: ("OPEN", "OPEN"), op: Neq }
 "default-path" = {"close": TypeBinary { operands: ("OPEN", "OPEN"), op: Neq }}
 "pie-path" = {"close": TypeBinary { operands: ("PIE", "OPEN"), op: Neq }}
 =====

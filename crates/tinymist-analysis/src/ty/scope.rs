@@ -59,6 +59,9 @@ pub struct ScopeTypeInfo {
     pub deps: Vec<(DeclExpr, u128)>,
     /// Type variables owned strictly by this scope.
     pub local_vars: FxHashMap<DeclExpr, TypeVarBounds>,
+    /// Strictly read-only mirrors of foreign variables referenced inside this
+    /// scope (enabling single-scope simplification without whole-file assembly).
+    pub external_vars: FxHashMap<DeclExpr, TypeVarBounds>,
     /// Checked documentation attached to definitions in this scope.
     pub var_docs: FxHashMap<DeclExpr, Arc<UntypedDefDocs>>,
     /// Span-to-type witness map strictly inside this scope.
@@ -126,11 +129,27 @@ pub trait ScopeOracle {
     fn binding_type_of(&mut self, decl: &DeclExpr) -> Option<(Ty, u128)>;
 
     /// Read-only lookup of a module export (`mod.item`), returning its
-    /// declaration, frozen type, and span-free hash.
-    fn module_export(&mut self, fid: TypstFileId, name: &StrRef) -> Option<(DeclExpr, Ty, u128)>;
+    /// optional declaration, frozen type, and span-free hash.
+    fn module_export(
+        &mut self,
+        fid: TypstFileId,
+        name: &StrRef,
+    ) -> Option<(Option<DeclExpr>, Ty, u128)>;
 
     /// Read-only lookup of raw documentation for an external/enclosing decl.
     fn var_docs_of(&mut self, decl: &DeclExpr) -> Option<Arc<UntypedDefDocs>>;
+
+    /// Called exclusively by `FileScope` as it evaluates top-level statements
+    /// sequentially to publish its own newly frozen `let` bindings into its
+    /// prefix table before evaluating later statements.
+    fn publish_prefix_binding(
+        &mut self,
+        _decl: DeclExpr,
+        _ty: Ty,
+        _hash: u128,
+        _scheme: Option<Arc<PolyScheme>>,
+    ) {
+    }
 }
 
 /// Computes a span-free 128-bit structural fingerprint of `ty` in `O(|DAG|)`.

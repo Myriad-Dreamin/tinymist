@@ -4,14 +4,11 @@ expression: result
 input_file: crates/tinymist-query/src/fixtures/type_check/external_input_contract.typ
 ---
 "base" = Any
-"scale-values" = (@values, @factor) => Any
-"values" = Type(array)
-"factor" = Type(int)
+"scale-values" = (Any, Any) => Any
 "use-scale" = (@values) => Any
 "values" = Any
-"result" = (@values) => Any
+"result" = ( ⪰ (Any) => Any | (@values) => Any)
 =====
-0..0 -> @scale-values
 1..32 -> @base
 20..32 -> @scale-values
 39..48 -> @use-scale

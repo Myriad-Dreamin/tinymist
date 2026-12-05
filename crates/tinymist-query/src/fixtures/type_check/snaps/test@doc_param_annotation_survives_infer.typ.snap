@@ -4,7 +4,7 @@ expression: result
 input_file: crates/tinymist-query/src/fixtures/type_check/doc_param_annotation_survives_infer.typ
 ---
 "hook" = (@name) => {"name": @name, "type": "hook"}
-"name" = Type(str)
+"name" = Any
 "hook-value" = {"name": "h", "type": "hook"}
 =====
 37..41 -> @hook

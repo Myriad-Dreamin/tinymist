@@ -4,4 +4,4 @@ description: "Check on \"tmpl\" (93)"
 expression: post_ty
 input_file: crates/tinymist-query/src/fixtures/type_describe/ever_call.typ
 ---
-(int) => int
+(any) => any

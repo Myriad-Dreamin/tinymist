@@ -5,11 +5,9 @@ input_file: crates/tinymist-query/src/fixtures/type_check/external_rest_builder.
 ---
 "base" = Any
 "collect-rest" = (...: @items) => (None, TypeUnary { lhs: Array<TypeUnary { lhs: @items, op: ElementOf }>, op: Spread }, )
-"items" = Args
 "collected" = "external"
 "number" = 1
 =====
-0..0 -> @collect-rest
 1..21 -> @base
 32..41 -> @collected
 45..57 -> @collect-rest

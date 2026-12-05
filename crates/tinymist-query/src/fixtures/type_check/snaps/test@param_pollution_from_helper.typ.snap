@@ -4,10 +4,10 @@ expression: result
 input_file: crates/tinymist-query/src/fixtures/type_check/param_pollution_from_helper.typ
 ---
 "check-free-var" = (@v) => None
-"v" = ( ⪰ Type(str) | "i")
+"v" = "i"
 "public" = (@expr, @var) => @expr
-"expr" = Type(int)
-"var" = Type(str)
+"expr" = Any
+"var" = Any
 "use-public" = 1
 =====
 5..19 -> @check-free-var
