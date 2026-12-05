@@ -25,10 +25,14 @@ mod syntax;
 
 pub(crate) use apply::*;
 pub(crate) use flow::*;
+pub(crate) use scope::{
+    CachedScopeType, scope_type_check, single_scope_type_info, type_check_file_incremental,
+};
 pub(crate) use select::*;
 pub(crate) use solver::*;
 
 /// Owns all type-check state for one stable dependency component.
+#[allow(dead_code)]
 struct TypeEnv {
     ctx: Arc<SharedContext>,
     component: FxHashSet<TypstFileId>,
@@ -127,15 +131,25 @@ impl TypeEnv {
             return self.results;
         }
 
-        // Run the per-scope read-only type checker across the component.
-        let checked = scope::check_component_with_scopes(&mut self, members);
-        self.results.extend(checked);
+        for fid in members.iter().rev() {
+            let ei = self
+                .exprs
+                .get(fid)
+                .unwrap_or_else(|| panic!("component expression batch is missing {fid:?}"))
+                .clone();
+            let guard = self.ctx.query_stat(*fid, "type_check");
+            guard.miss();
+            let type_info = type_check(ei, &mut self);
+            self.results.insert(*fid, type_info);
+        }
+
         self.results
     }
 }
 
 /// Type checks every member of a stable component in one standardized
 /// environment and returns only completed results.
+#[allow(dead_code)]
 pub(super) fn type_check_component(
     ctx: Arc<SharedContext>,
     members: &[TypstFileId],
@@ -239,8 +253,8 @@ pub(crate) struct TypeChecker<'a> {
     /// Foreign variables whose local mirrors in `self.info.vars` are strictly
     /// read-only and must never be mutated by this scope's solver.
     readonly_vars: FxHashSet<DeclExpr>,
-    /// Dependencies queried via `scope_oracle` (`dep_decl -> interface_hash`).
-    recorded_deps: FxHashMap<DeclExpr, u128>,
+    /// Span-free dependencies queried via `scope_oracle` (`ScopeDep -> interface_hash`).
+    recorded_deps: FxHashMap<ScopeDep, u128>,
     /// Outgoing call arguments observed inside this scope (`callee -> args`).
     outgoing_calls: FxHashMap<DeclExpr, Vec<Interned<ArgsTy>>>,
 
@@ -296,17 +310,16 @@ impl TyCtxMut for TypeChecker<'_> {
                 .as_deref_mut()
                 .unwrap()
                 .module_export(fid, name);
-            found.map(|(opt_decl, ty, hash)| {
+            found.map(|(opt_decl, ty, dep, hash)| {
                 if let Some(target) = opt_decl {
                     if matches!(target.as_ref(), Decl::Module(_)) {
+                        self.recorded_deps.entry(dep).or_insert(hash);
                         Ty::Builtin(BuiltinTy::Module(target))
                     } else {
                         Ty::Var(self.get_var(&target))
                     }
                 } else {
-                    self.recorded_deps
-                        .entry(Decl::module(fid).into())
-                        .or_insert(hash);
+                    self.recorded_deps.entry(dep).or_insert(hash);
                     ty
                 }
             })
@@ -400,13 +413,13 @@ impl TypeChecker<'_> {
                     (opt_scheme, opt_binding, opt_docs)
                 };
                 imported_docs = opt_docs;
-                if let Some((scheme, hash)) = opt_scheme {
-                    self.recorded_deps.entry(decl.clone()).or_insert(hash);
+                if let Some((scheme, dep, hash)) = opt_scheme {
+                    self.recorded_deps.entry(dep).or_insert(hash);
                     self.info.cache_scheme(decl.clone(), scheme.clone());
                     let inst = self.instantiate_scheme(&scheme, 0);
                     init.lbs.insert_mut(inst);
-                } else if let Some((ty, hash)) = opt_binding {
-                    self.recorded_deps.entry(decl.clone()).or_insert(hash);
+                } else if let Some((ty, dep, hash)) = opt_binding {
+                    self.recorded_deps.entry(dep).or_insert(hash);
                     init.lbs.insert_mut(ty);
                 }
             }

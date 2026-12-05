@@ -16,6 +16,35 @@ use crate::ty::hints::ValueHints;
 use crate::ty::prelude::*;
 use crate::ty::scheme::PolyScheme;
 
+/// Span-free dependency identity recorded when one scope reads an interface
+/// from another scope (same-file or cross-file).
+///
+/// Because every variant is completely independent of source byte spans, edits
+/// that shift line numbers in a dependency file never break early-cutoff
+/// validation in downstream scopes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ScopeDep {
+    /// Dependency on a named `FuncScope`'s canonical [`PolyScheme`] hash.
+    FuncScope(ScopeId),
+    /// Dependency on a top-level `FileScope` binding's frozen type hash,
+    /// identified span-freely by `(file, name, ordinal)`.
+    FileBinding {
+        /// Defining file id.
+        fid: TypstFileId,
+        /// Binding name.
+        name: Interned<str>,
+        /// Sequential 0-based ordinal distinguishing shadowed top-level bindings.
+        ordinal: u32,
+    },
+    /// Dependency on a named module export (`fid.name`).
+    ModuleExport {
+        /// Exporting module file id.
+        fid: TypstFileId,
+        /// Exported symbol name.
+        name: Interned<str>,
+    },
+}
+
 /// Output specific to either a [`ScopeId::Func`] or a [`ScopeId::File`].
 #[derive(Debug, Clone)]
 pub enum ScopeTypeResult {
@@ -55,8 +84,9 @@ pub struct ScopeTypeInfo {
     /// Span-free structural fingerprint of the scope's syntax body.
     pub body_fingerprint: u128,
     /// External/enclosing dependencies read via [`ScopeOracle`] while checking
-    /// this scope: `(dep_decl, dep_interface_hash)` for early-cutoff checks.
-    pub deps: Vec<(DeclExpr, u128)>,
+    /// this scope: span-free `(ScopeDep, dep_interface_hash)` pairs for
+    /// incremental early-cutoff validation.
+    pub deps: Vec<(ScopeDep, u128)>,
     /// Type variables owned strictly by this scope.
     pub local_vars: FxHashMap<DeclExpr, TypeVarBounds>,
     /// Strictly read-only mirrors of foreign variables referenced inside this
@@ -120,21 +150,23 @@ impl ScopeTypeInfo {
 /// Read-only oracle for querying types and polymorphic schemes owned by OTHER
 /// scopes (both same-file and cross-file) without ever mutating them.
 pub trait ScopeOracle {
-    /// Read-only lookup of a function's immutable polymorphic scheme and its
-    /// span-free 128-bit interface hash.
-    fn scheme_of(&mut self, decl: &DeclExpr) -> Option<(Arc<PolyScheme>, u128)>;
+    /// Read-only lookup of a function's immutable polymorphic scheme, its
+    /// span-free dependency key, and its 128-bit interface hash.
+    fn scheme_of(&mut self, decl: &DeclExpr) -> Option<(Arc<PolyScheme>, ScopeDep, u128)>;
 
     /// Read-only lookup of a value/binding's frozen type (from `FileScope`
-    /// sequential prefix or external module export) and its span-free hash.
-    fn binding_type_of(&mut self, decl: &DeclExpr) -> Option<(Ty, u128)>;
+    /// sequential prefix or external module export), its span-free dependency
+    /// key, and its 128-bit hash.
+    fn binding_type_of(&mut self, decl: &DeclExpr) -> Option<(Ty, ScopeDep, u128)>;
 
     /// Read-only lookup of a module export (`mod.item`), returning its
-    /// optional declaration, frozen type, and span-free hash.
+    /// optional declaration, frozen type, span-free dependency key, and 128-bit
+    /// hash.
     fn module_export(
         &mut self,
         fid: TypstFileId,
         name: &StrRef,
-    ) -> Option<(Option<DeclExpr>, Ty, u128)>;
+    ) -> Option<(Option<DeclExpr>, Ty, ScopeDep, u128)>;
 
     /// Read-only lookup of raw documentation for an external/enclosing decl.
     fn var_docs_of(&mut self, decl: &DeclExpr) -> Option<Arc<UntypedDefDocs>>;

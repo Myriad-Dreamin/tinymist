@@ -41,7 +41,7 @@ input_file: crates/tinymist-query/src/fixtures/completion/func_with_args.typ
     "kind": 5,
     "label": "class",
     "labelDetails": {
-     "description": "\"article\" | \"letter\""
+     "description": "\"article\" | \"letter\" | str"
     },
     "sortText": "001",
     "textEdit": {

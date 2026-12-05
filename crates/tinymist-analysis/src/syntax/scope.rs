@@ -118,6 +118,10 @@ pub struct ScopeIndex {
     pub file_items: Vec<FileScopeItem>,
     /// Sorted `(byte_range, ScopeId::Func)` entries for cursor-to-scope lookup.
     pub func_ranges: Vec<(Range<usize>, ScopeId)>,
+    /// Span-free `(name, ordinal)` identity for every top-level declaration.
+    pub decl_ordinals: FxHashMap<DeclExpr, (Interned<str>, u32)>,
+    /// Reverse lookup from span-free `(name, ordinal)` to current-revision `DeclExpr`.
+    pub ordinal_to_decl: FxHashMap<(Interned<str>, u32), DeclExpr>,
 }
 
 impl ScopeIndex {
@@ -300,11 +304,18 @@ impl ScopeIndex {
             }),
         );
 
+        let ordinal_to_decl: FxHashMap<(Interned<str>, u32), DeclExpr> = top_decl_ordinals
+            .iter()
+            .map(|(decl, key)| (key.clone(), decl.clone()))
+            .collect();
+
         Self {
             scopes,
             decl_to_scope,
             file_items,
             func_ranges,
+            decl_ordinals: top_decl_ordinals,
+            ordinal_to_decl,
         }
     }
 

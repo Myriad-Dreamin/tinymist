@@ -47,7 +47,11 @@ impl CompletionPair<'_, '_, '_> {
             .filter(|ty| !matches!(ty, Ty::Any));
         crate::log_debug_ct!("type_field_access_completions_on: {target:?} -> {ty:?}");
         let mut defines = Defines {
-            types: self.worker.ctx.type_check(&self.cursor.source),
+            types: self
+                .worker
+                .ctx
+                .shared_()
+                .type_check_scope_at(&self.cursor.source, target.span()),
             defines: Default::default(),
             docs: Default::default(),
         };

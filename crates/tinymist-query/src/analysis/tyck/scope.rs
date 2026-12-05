@@ -1,5 +1,6 @@
 //! Per-scope read-only type checking (`FileScope` sequential engine +
-//! `FuncScope` lazy polymorphic engine) and compatibility `TypeInfo` assembly.
+//! `FuncScope` lazy polymorphic engine), incremental early-cutoff driver
+//! (`GlobalScopeDriver`), and compatibility `TypeInfo` assembly.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -10,12 +11,12 @@ use tinymist_analysis::syntax::{
     Decl, DeclExpr, Expr, ExprInfo, FileScopeItem, ScopeBody, ScopeId, ScopeIndex,
 };
 use tinymist_analysis::ty::{
-    ArgsTy, BuiltinTy, PolyScheme, ScopeOracle, ScopeTypeInfo, ScopeTypeResult, Ty, TypeInfo,
-    TypeVar, TypeVarBounds, fingerprint_ty,
+    ArgsTy, BuiltinTy, PolyScheme, ScopeDep, ScopeOracle, ScopeTypeInfo, ScopeTypeResult, Ty,
+    TypeInfo, TypeVar, TypeVarBounds, fingerprint_ty,
 };
 use typst::syntax::ast::BinOp;
 
-use super::{SharedContext, SolverState, TypeChecker, TypeEnv, TypstFileId};
+use super::{SharedContext, SolverState, TypeChecker, TypstFileId};
 use crate::adt::interner::Interned;
 use crate::docs::UntypedDefDocs;
 
@@ -24,6 +25,17 @@ const MAX_CYCLE_ITERS: usize = 2;
 
 /// Maximum outgoing call sites recorded per callee within a single scope.
 pub(super) const MAX_OUTGOING_CALLS_PER_CALLEE: usize = 8;
+
+/// Cached per-scope type-checking entry stored in `AnalysisRevSlot::scope_types`.
+#[derive(Clone)]
+pub(crate) struct CachedScopeType {
+    /// Revision of the owning source file when `info.mapping` spans were produced.
+    pub file_revision: usize,
+    /// Span-free structural fingerprint of the scope's syntax body + docs.
+    pub body_fingerprint: u128,
+    /// Immutable per-scope type-checking output.
+    pub info: Arc<ScopeTypeInfo>,
+}
 
 /// Computes a deterministic, span-free 36-bit tag identifying `scope_id` so
 /// scope-local generated `DefId`s never collide when multiple scopes are
@@ -42,7 +54,6 @@ pub(crate) fn scope_fresh_tag(scope_id: &ScopeId) -> u64 {
             key.ordinal.hash(&mut h);
         }
     }
-    // Keep non-zero 36-bit tag (disjoint from legacy tag 0).
     let raw = h.finish() & ((1u64 << 36) - 1);
     if raw == 0 { 1 } else { raw }
 }
@@ -274,6 +285,47 @@ pub(crate) fn check_file_scope(
     })
 }
 
+/// Builds a lightweight, self-contained [`TypeInfo`] covering ONLY a single
+/// [`ScopeTypeInfo`] (used by LSP cursor queries without checking sibling
+/// scopes).
+pub(crate) fn single_scope_type_info(ei: &ExprInfo, scope_info: &ScopeTypeInfo) -> Arc<TypeInfo> {
+    let mut info = TypeInfo::default();
+    info.valid = true;
+    info.fid = Some(ei.fid);
+    info.revision = ei.revision;
+
+    for (decl, bounds) in &scope_info.local_vars {
+        info.vars.insert(decl.clone(), bounds.clone());
+    }
+    for (decl, bounds) in &scope_info.external_vars {
+        info.vars
+            .entry(decl.clone())
+            .or_insert_with(|| bounds.clone());
+    }
+    for (decl, docs) in &scope_info.var_docs {
+        info.var_docs.insert(decl.clone(), docs.clone());
+    }
+    for (span, tys) in &scope_info.mapping {
+        info.mapping.insert(*span, tys.clone());
+    }
+
+    match &scope_info.result {
+        ScopeTypeResult::Func { sig, scheme, .. } => {
+            if let Some(body) = ei.scope_index.scopes.get(&scope_info.scope_id)
+                && let Some(decl) = &body.decl
+            {
+                info.scheme_roots.insert(decl.clone(), sig.clone());
+                info.cache_scheme(decl.clone(), scheme.clone());
+            }
+        }
+        ScopeTypeResult::File { named_exports, .. } => {
+            info.exports = named_exports.clone();
+        }
+    }
+
+    Arc::new(info)
+}
+
 /// Assembles a full-file compatibility [`TypeInfo`] from a file's `FileScope`
 /// and its checked `FuncScope`s.
 ///
@@ -350,96 +402,80 @@ pub(crate) fn assemble_type_info(
     Arc::new(info)
 }
 
-/// Checks every member of a type-check component using the per-scope read-only
-/// engine and assembles a compatibility [`TypeInfo`] for each member.
-pub(super) fn check_component_with_scopes(
-    env: &mut TypeEnv,
-    members: &[TypstFileId],
-) -> FxHashMap<TypstFileId, Arc<TypeInfo>> {
-    let mut driver = ComponentScopeDriver::new(env);
-    let mut results = FxHashMap::default();
-
-    for &fid in members.iter().rev() {
-        let ei = driver
-            .env
-            .exprs
-            .get(&fid)
-            .unwrap_or_else(|| panic!("component expression batch is missing {fid:?}"))
-            .clone();
-        let guard = driver.env.ctx.query_stat(fid, "type_check");
-        guard.miss();
-
-        let type_check_start = tinymist_std::time::Instant::now();
-        driver.current_fid = fid;
-
-        // 1. Evaluate FileScope sequentially (top-level FuncScopes stay lazy).
-        let file_scope = driver
-            .demand_scope(&ScopeId::File(fid))
-            .expect("FileScope must succeed for component member");
-
-        // 2. Demand every remaining FuncScope in this file to assemble the
-        //    complete compatibility TypeInfo (Step 4 will demand only the
-        //    cursor scope for LSP hover/completion).
-        let func_ids: Vec<ScopeId> = ei
-            .scope_index
-            .file_items
-            .iter()
-            .filter_map(|item| match item {
-                FileScopeItem::Func { scope_id, .. } => Some(scope_id.clone()),
-                FileScopeItem::Stmt { .. } => None,
-            })
-            .collect();
-        let mut func_scopes = FxHashMap::default();
-        for sid in func_ids {
-            if let Some(sinfo) = driver.demand_scope(&sid) {
-                func_scopes.insert(sid, sinfo);
-            }
-        }
-
-        let info = assemble_type_info(&ei, &file_scope, &func_scopes);
-        let elapsed = type_check_start.elapsed();
-        crate::log_debug_ct!("Per-scope type checking on {fid:?} took {elapsed:?}");
-        results.insert(fid, info);
-    }
-
-    results
+/// Checks a single scope on demand using `SharedContext`'s revision-managed
+/// per-scope incremental cache with dependency-interface early-cutoff.
+pub(crate) fn scope_type_check(
+    ctx: Arc<SharedContext>,
+    scope_id: &ScopeId,
+    need_fresh_spans: bool,
+) -> Option<Arc<ScopeTypeInfo>> {
+    let mut driver = GlobalScopeDriver::new(ctx);
+    driver.demand_scope(scope_id, need_fresh_spans)
 }
 
-/// Concrete [`ScopeOracle`] driving per-scope checking for one dependency
-/// component (handling sequential `FileScope` prefix exports, lazy `FuncScope`
-/// checking, bounded mutual-recursion fixpoint, and external file lookup).
-struct ComponentScopeDriver<'a> {
-    env: &'a mut TypeEnv,
-    current_fid: TypstFileId,
-    /// Completed per-scope results within this component.
-    scope_cache: FxHashMap<ScopeId, Arc<ScopeTypeInfo>>,
-    /// Sequential prefix bindings published by `FileScope`s in source order.
+/// Type-checks a complete file using the per-scope incremental cache with
+/// early-cutoff, reusing any unchanged scopes from previous revisions and
+/// assembling a compatibility [`TypeInfo`].
+pub(crate) fn type_check_file_incremental(ctx: Arc<SharedContext>, ei: &ExprInfo) -> Arc<TypeInfo> {
+    let mut driver = GlobalScopeDriver::new(ctx);
+    driver.check_full_file(ei)
+}
+
+/// Global per-scope incremental [`ScopeOracle`] backed by
+/// [`SharedContext`]'s revision-managed `scope_types` cache.
+///
+/// Guarantees:
+/// - **Strict Cross-Scope Read-Only**: every foreign scope is accessed through
+///   immutable `Arc<ScopeTypeInfo>` / `Arc<PolyScheme>`.
+/// - **True Early-Cutoff**: if a scope's span-free `body_fingerprint` matches
+///   its previous revision AND every recorded span-free `(ScopeDep, hash)` still
+///   resolves to the exact same interface hash, the previous `Arc<ScopeTypeInfo>`
+///   is reused with **0 recomputations**.
+/// - **Deadlock-Free Concurrency**: uses non-blocking `current()` / `previous()`
+///   / `publish()` on `IncrCacheMap` rather than holding cross-file locks while
+///   recursing.
+pub(crate) struct GlobalScopeDriver {
+    ctx: Arc<SharedContext>,
+    /// Local ExprInfo cache for this driver invocation.
+    expr_cache: FxHashMap<TypstFileId, Option<ExprInfo>>,
+    /// Local scope cache for this driver invocation (also mirrors published scopes).
+    local_scopes: FxHashMap<ScopeId, Arc<ScopeTypeInfo>>,
+    /// Sequential prefix bindings published by in-progress `FileScope`s in source order.
     prefix_bindings: FxHashMap<DeclExpr, (Ty, u128, Option<Arc<PolyScheme>>)>,
-    /// Active scopes currently on the call stack (for cycle detection).
+    /// Active scopes currently being computed on this call stack.
     active_scopes: Vec<ScopeId>,
-    /// Parallel stack tracking whether each active frame encountered a cycle back-edge.
+    /// Parallel stack tracking whether each active frame hit a cycle back-edge.
     cycle_hit_stack: Vec<bool>,
-    /// Scopes that were hit as cycle back-edge targets (cycle heads).
+    /// Scopes hit as cycle back-edge targets (cycle heads).
     cycle_roots: FxHashSet<ScopeId>,
     /// Current iteration approximation for active cycle-head `FuncScope`s.
     cycle_approx: FxHashMap<ScopeId, (Arc<PolyScheme>, u128)>,
-    /// External file `TypeInfo` cache within this driver to avoid redundant lookups.
-    ext_type_infos: FxHashMap<TypstFileId, Option<(ExprInfo, Arc<TypeInfo>)>>,
+    /// Scopes currently undergoing early-cutoff dependency validation (cycle guard).
+    validating: FxHashSet<ScopeId>,
 }
 
-impl<'a> ComponentScopeDriver<'a> {
-    fn new(env: &'a mut TypeEnv) -> Self {
+impl GlobalScopeDriver {
+    pub(crate) fn new(ctx: Arc<SharedContext>) -> Self {
         Self {
-            env,
-            current_fid: *tinymist_world::DETACHED_ENTRY,
-            scope_cache: FxHashMap::default(),
+            ctx,
+            expr_cache: FxHashMap::default(),
+            local_scopes: FxHashMap::default(),
             prefix_bindings: FxHashMap::default(),
             active_scopes: Vec::new(),
             cycle_hit_stack: Vec::new(),
             cycle_roots: FxHashSet::default(),
             cycle_approx: FxHashMap::default(),
-            ext_type_infos: FxHashMap::default(),
+            validating: FxHashSet::default(),
         }
+    }
+
+    fn expr_info(&mut self, fid: TypstFileId) -> Option<ExprInfo> {
+        if let Some(cached) = self.expr_cache.get(&fid) {
+            return cached.clone();
+        }
+        let ei = self.ctx.expr_stage_by_id(fid);
+        self.expr_cache.insert(fid, ei.clone());
+        ei
     }
 
     fn mark_cycle(&mut self, target: &ScopeId) {
@@ -460,49 +496,188 @@ impl<'a> ComponentScopeDriver<'a> {
         (scheme, hash)
     }
 
-    fn external_info(&mut self, fid: TypstFileId) -> Option<(ExprInfo, Arc<TypeInfo>)> {
-        if let Some(cached) = self.ext_type_infos.get(&fid) {
-            return cached.clone();
+    /// Computes a span-free [`ScopeDep`] for a declaration in `fid`.
+    fn dep_for_decl(&self, ei: &ExprInfo, decl: &DeclExpr) -> ScopeDep {
+        let fid = ei.fid;
+        if let Some(sid @ ScopeId::Func(_)) = ei.scope_index.decl_to_scope.get(decl) {
+            return ScopeDep::FuncScope(sid.clone());
         }
-        let ei = self.env.expr_info(self.current_fid, fid);
-        let entry = ei.and_then(|ei| {
-            let ti = self.env.external_type_info(self.current_fid, ei.clone())?;
-            Some((ei, ti))
-        });
-        self.ext_type_infos.insert(fid, entry.clone());
-        entry
+        if let Some((name, ordinal)) = ei.scope_index.decl_ordinals.get(decl) {
+            return ScopeDep::FileBinding {
+                fid,
+                name: name.clone(),
+                ordinal: *ordinal,
+            };
+        }
+        ScopeDep::ModuleExport {
+            fid,
+            name: decl.name().clone(),
+        }
     }
 
-    fn demand_scope(&mut self, scope_id: &ScopeId) -> Option<Arc<ScopeTypeInfo>> {
-        if let Some(cached) = self.scope_cache.get(scope_id) {
-            return Some(cached.clone());
+    /// Resolves the current 128-bit interface hash of a span-free [`ScopeDep`]
+    /// during early-cutoff validation.
+    fn current_dep_hash(&mut self, dep: &ScopeDep) -> Option<u128> {
+        match dep {
+            ScopeDep::FuncScope(sid) => {
+                if self.active_scopes.contains(sid) || self.validating.contains(sid) {
+                    return None;
+                }
+                self.demand_scope(sid, false).map(|s| s.interface_hash())
+            }
+            ScopeDep::FileBinding { fid, name, ordinal } => {
+                let ei = self.expr_info(*fid)?;
+                let decl = ei
+                    .scope_index
+                    .ordinal_to_decl
+                    .get(&(name.clone(), *ordinal))?
+                    .clone();
+                if let Some((_, hash, _)) = self.prefix_bindings.get(&decl) {
+                    return Some(*hash);
+                }
+                let file_sid = ScopeId::File(*fid);
+                if self.active_scopes.contains(&file_sid) || self.validating.contains(&file_sid) {
+                    return None;
+                }
+                let file_info = self.demand_scope(&file_sid, false)?;
+                match &file_info.result {
+                    ScopeTypeResult::File { export_hashes, .. } => {
+                        export_hashes.get(&decl).copied()
+                    }
+                    _ => None,
+                }
+            }
+            ScopeDep::ModuleExport { fid, name } => {
+                self.module_export(*fid, name).map(|(_, _, _, hash)| hash)
+            }
         }
+    }
+
+    /// Attempts to validate and reuse `cached` from a previous revision via
+    /// true dependency-interface early-cutoff.
+    fn validate_cached(
+        &mut self,
+        scope_id: &ScopeId,
+        ei: &ExprInfo,
+        body_fp: u128,
+        need_fresh_spans: bool,
+        cached: &CachedScopeType,
+    ) -> bool {
+        if cached.body_fingerprint != body_fp {
+            return false;
+        }
+        if need_fresh_spans && cached.file_revision != ei.revision {
+            return false;
+        }
+        if !self.validating.insert(scope_id.clone()) {
+            return false;
+        }
+
+        let mut all_match = true;
+        for (dep, prev_hash) in &cached.info.deps {
+            if self.current_dep_hash(dep) != Some(*prev_hash) {
+                all_match = false;
+                break;
+            }
+        }
+
+        self.validating.remove(scope_id);
+        all_match
+    }
+
+    /// Re-populates `self.prefix_bindings` from a cached `FileScope` so sibling
+    /// `FuncScope`s demanded during the same driver run see its exports immediately.
+    fn seed_prefix_from_file_scope(&mut self, file_info: &ScopeTypeInfo) {
+        if let ScopeTypeResult::File {
+            seq_exports,
+            export_hashes,
+            ..
+        } = &file_info.result
+        {
+            for (decl, ty) in seq_exports {
+                let hash = export_hashes
+                    .get(decl)
+                    .copied()
+                    .unwrap_or_else(|| fingerprint_ty(ty));
+                let opt_scheme = if is_callable_ty(ty) {
+                    Some(Arc::new(PolyScheme::build(&file_info.local_vars, ty)))
+                } else {
+                    None
+                };
+                self.prefix_bindings
+                    .entry(decl.clone())
+                    .or_insert_with(|| (ty.clone(), hash, opt_scheme));
+            }
+        }
+    }
+
+    pub(crate) fn demand_scope(
+        &mut self,
+        scope_id: &ScopeId,
+        need_fresh_spans: bool,
+    ) -> Option<Arc<ScopeTypeInfo>> {
+        let fid = scope_id.file_id();
+        let ei = self.expr_info(fid)?;
+        let body = ei.scope_index.scopes.get(scope_id)?.clone();
+        let body_fp = body.body_fingerprint;
+
+        // 1. Check current-revision cache first (O(1) hit).
+        if let Some(cached) = self.ctx.current_scope_type(scope_id)
+            && (!need_fresh_spans || cached.file_revision == ei.revision)
+        {
+            if matches!(scope_id, ScopeId::File(_)) {
+                self.seed_prefix_from_file_scope(&cached.info);
+            }
+            self.local_scopes
+                .insert(scope_id.clone(), cached.info.clone());
+            return Some(cached.info);
+        }
+
+        // 2. Cycle guard on active stack.
         if self.active_scopes.contains(scope_id) {
             self.mark_cycle(scope_id);
             return None;
         }
 
-        let fid = scope_id.file_id();
-        let ei = self.env.exprs.get(&fid)?.clone();
-        let ctx = self.env.ctx.clone();
-        let prev_fid = self.current_fid;
-        self.current_fid = fid;
+        // 3. Early-cutoff validation against previous revision.
+        if let Some(prev) = self.ctx.previous_scope_type(scope_id)
+            && self.validate_cached(scope_id, &ei, body_fp, need_fresh_spans, &prev)
+        {
+            let _stat = self.ctx.query_stat(fid, "scope_type_check");
+            // Republish validated entry into current revision (preserving its
+            // original `file_revision` so span-freshness remains exact!).
+            self.ctx.publish_scope_type(scope_id.clone(), prev.clone());
+            if matches!(scope_id, ScopeId::File(_)) {
+                self.seed_prefix_from_file_scope(&prev.info);
+            }
+            self.local_scopes
+                .insert(scope_id.clone(), prev.info.clone());
+            return Some(prev.info);
+        }
+
+        // 4. Cache miss: compute this scope strictly read-only.
+        let scope_guard = self.ctx.query_stat(fid, "scope_type_check");
+        scope_guard.miss();
+
+        let file_guard = self.ctx.mark_file_type_checked(fid).then(|| {
+            let g = self.ctx.query_stat(fid, "type_check");
+            g.miss();
+            g
+        });
 
         self.active_scopes.push(scope_id.clone());
         self.cycle_hit_stack.push(false);
 
         let mut result = match scope_id {
-            ScopeId::File(_) => check_file_scope(ctx.clone(), ei.clone(), self),
-            ScopeId::Func(_) => {
-                let body = ei.scope_index.scopes.get(scope_id)?.clone();
-                check_func_scope(ctx.clone(), ei.clone(), &body, self)
-            }
+            ScopeId::File(_) => check_file_scope(self.ctx.clone(), ei.clone(), self),
+            ScopeId::Func(_) => check_func_scope(self.ctx.clone(), ei.clone(), &body, self),
         };
 
         let hit_cycle = self.cycle_hit_stack.pop().unwrap_or(false);
         self.active_scopes.pop();
 
-        // Bounded fixpoint convergence for cycle-head FuncScopes (`f <-> g`).
+        // Bounded fixpoint convergence for cycle-head FuncScopes whose iteration 0
+        // yielded a purely open return type.
         let was_cycle_root = self.cycle_roots.remove(scope_id);
         let needs_fixpoint = matches!(
             &result.result,
@@ -512,150 +687,152 @@ impl<'a> ComponentScopeDriver<'a> {
             }
         );
         if was_cycle_root && needs_fixpoint && matches!(scope_id, ScopeId::Func(_)) {
-            if let Some(body) = ei.scope_index.scopes.get(scope_id).cloned() {
-                let mut prev_hash = result.interface_hash();
-                for _iter in 1..MAX_CYCLE_ITERS {
-                    if let Some((scheme, hash)) = result.func_scheme() {
-                        self.cycle_approx
-                            .insert(scope_id.clone(), (scheme.clone(), hash));
-                    }
-                    self.active_scopes.push(scope_id.clone());
-                    self.cycle_hit_stack.push(false);
-                    let next = check_func_scope(ctx.clone(), ei.clone(), &body, self);
-                    self.cycle_hit_stack.pop();
-                    self.active_scopes.pop();
-                    self.cycle_roots.remove(scope_id);
-
-                    let next_hash = next.interface_hash();
-                    result = next;
-                    if next_hash == prev_hash {
-                        break;
-                    }
-                    prev_hash = next_hash;
+            let mut prev_hash = result.interface_hash();
+            for _iter in 1..MAX_CYCLE_ITERS {
+                if let Some((scheme, hash)) = result.func_scheme() {
+                    self.cycle_approx
+                        .insert(scope_id.clone(), (scheme.clone(), hash));
                 }
-                self.cycle_approx.remove(scope_id);
+                self.active_scopes.push(scope_id.clone());
+                self.cycle_hit_stack.push(false);
+                let next = check_func_scope(self.ctx.clone(), ei.clone(), &body, self);
+                self.cycle_hit_stack.pop();
+                self.active_scopes.pop();
+                self.cycle_roots.remove(scope_id);
+
+                let next_hash = next.interface_hash();
+                result = next;
+                if next_hash == prev_hash {
+                    break;
+                }
+                prev_hash = next_hash;
             }
+            self.cycle_approx.remove(scope_id);
         }
 
-        self.current_fid = prev_fid;
+        drop(file_guard);
+        drop(scope_guard);
 
-        // Commit to cache unless this frame depended on an unresolved outer cycle
-        // approximation (in which case a later demand will re-run cleanly).
         let outer_in_cycle = self.cycle_hit_stack.last().copied().unwrap_or(false);
         if (!hit_cycle || was_cycle_root) && !outer_in_cycle {
-            self.scope_cache.insert(scope_id.clone(), result.clone());
+            let entry = CachedScopeType {
+                file_revision: ei.revision,
+                body_fingerprint: body_fp,
+                info: result.clone(),
+            };
+            self.ctx.publish_scope_type(scope_id.clone(), entry);
+            self.local_scopes.insert(scope_id.clone(), result.clone());
         }
 
         Some(result)
     }
+
+    pub(crate) fn check_full_file(&mut self, ei: &ExprInfo) -> Arc<TypeInfo> {
+        let fid = ei.fid;
+        self.expr_cache.insert(fid, Some(ei.clone()));
+
+        let type_check_start = tinymist_std::time::Instant::now();
+
+        // 1. Demand FileScope sequentially (reusing cached entry via early-cutoff
+        //    if top-level statements and their dependencies are unchanged).
+        let file_scope = self
+            .demand_scope(&ScopeId::File(fid), false)
+            .expect("FileScope must exist");
+
+        // 2. Demand every top-level FuncScope in source order (reusing every
+        //    unchanged FuncScope via early-cutoff!).
+        let func_ids: Vec<ScopeId> = ei
+            .scope_index
+            .file_items
+            .iter()
+            .filter_map(|item| match item {
+                FileScopeItem::Func { scope_id, .. } => Some(scope_id.clone()),
+                FileScopeItem::Stmt { .. } => None,
+            })
+            .collect();
+        let mut func_scopes = FxHashMap::default();
+        for sid in func_ids {
+            if let Some(sinfo) = self.demand_scope(&sid, false) {
+                func_scopes.insert(sid, sinfo);
+            }
+        }
+
+        let info = assemble_type_info(ei, &file_scope, &func_scopes);
+        let elapsed = type_check_start.elapsed();
+        crate::log_debug_ct!("Incremental per-scope type checking on {fid:?} took {elapsed:?}");
+        info
+    }
 }
 
-impl ScopeOracle for ComponentScopeDriver<'_> {
-    fn scheme_of(&mut self, decl: &DeclExpr) -> Option<(Arc<PolyScheme>, u128)> {
+impl ScopeOracle for GlobalScopeDriver {
+    fn scheme_of(&mut self, decl: &DeclExpr) -> Option<(Arc<PolyScheme>, ScopeDep, u128)> {
         let fid = decl.file_id()?;
-        if self.env.component.contains(&fid) {
-            let scope_id = self
-                .env
-                .exprs
-                .get(&fid)?
-                .scope_index
-                .decl_to_scope
-                .get(decl)
-                .cloned()?;
-            match scope_id {
-                ScopeId::Func(_) => {
-                    if self.active_scopes.contains(&scope_id) {
-                        self.mark_cycle(&scope_id);
-                        return Some(
-                            self.cycle_approx
-                                .get(&scope_id)
-                                .cloned()
-                                .unwrap_or_else(Self::open_cycle_scheme),
-                        );
-                    }
-                    let info = self.demand_scope(&scope_id)?;
-                    info.func_scheme().map(|(s, h)| (s.clone(), h))
+        let ei = self.expr_info(fid)?;
+        let scope_id = ei.scope_index.decl_to_scope.get(decl).cloned()?;
+        match scope_id {
+            ScopeId::Func(_) => {
+                let dep = ScopeDep::FuncScope(scope_id.clone());
+                if self.active_scopes.contains(&scope_id) {
+                    self.mark_cycle(&scope_id);
+                    let (scheme, hash) = self
+                        .cycle_approx
+                        .get(&scope_id)
+                        .cloned()
+                        .unwrap_or_else(Self::open_cycle_scheme);
+                    return Some((scheme, dep, hash));
                 }
-                ScopeId::File(_) => {
+                let info = self.demand_scope(&scope_id, false)?;
+                info.func_scheme().map(|(s, h)| (s.clone(), dep, h))
+            }
+            ScopeId::File(_) => {
+                let dep = self.dep_for_decl(&ei, decl);
+                if let Some((_, hash, opt_scheme)) = self.prefix_bindings.get(decl) {
+                    return opt_scheme.as_ref().map(|s| (s.clone(), dep, *hash));
+                }
+                if !self.active_scopes.contains(&scope_id) {
+                    let _ = self.demand_scope(&scope_id, false);
                     if let Some((_, hash, opt_scheme)) = self.prefix_bindings.get(decl) {
-                        return opt_scheme.as_ref().map(|s| (s.clone(), *hash));
+                        return opt_scheme.as_ref().map(|s| (s.clone(), dep, *hash));
                     }
-                    if !self.active_scopes.contains(&scope_id) {
-                        let _ = self.demand_scope(&scope_id);
-                        if let Some((_, hash, opt_scheme)) = self.prefix_bindings.get(decl) {
-                            return opt_scheme.as_ref().map(|s| (s.clone(), *hash));
-                        }
-                    }
-                    None
                 }
+                None
             }
-        } else {
-            let (ext_ei, ext_ti) = self.external_info(fid)?;
-            if let Some(scheme) = ext_ti.get_or_build_scheme(decl) {
-                let hash = scheme.fingerprint();
-                return Some((scheme, hash));
-            }
-            if let Some(Expr::Decl(target)) = ext_ei.exports.get(decl.name())
-                && let Some(scheme) = ext_ti.get_or_build_scheme(target)
-            {
-                let hash = scheme.fingerprint();
-                return Some((scheme, hash));
-            }
-            None
         }
     }
 
-    fn binding_type_of(&mut self, decl: &DeclExpr) -> Option<(Ty, u128)> {
+    fn binding_type_of(&mut self, decl: &DeclExpr) -> Option<(Ty, ScopeDep, u128)> {
         let fid = decl.file_id()?;
-        if self.env.component.contains(&fid) {
-            if let Some((ty, hash, _)) = self.prefix_bindings.get(decl) {
-                return Some((ty.clone(), *hash));
-            }
-            let scope_id = self
-                .env
-                .exprs
-                .get(&fid)?
-                .scope_index
-                .decl_to_scope
-                .get(decl)
-                .cloned()?;
-            match scope_id {
-                ScopeId::Func(_) => {
-                    if self.active_scopes.contains(&scope_id) {
-                        self.mark_cycle(&scope_id);
-                        return Some((Ty::Any, 0));
-                    }
-                    let info = self.demand_scope(&scope_id)?;
-                    match &info.result {
-                        ScopeTypeResult::Func {
-                            sig, scheme_hash, ..
-                        } => Some((sig.clone(), *scheme_hash)),
-                        _ => None,
-                    }
+        let ei = self.expr_info(fid)?;
+        let dep = self.dep_for_decl(&ei, decl);
+
+        if let Some((ty, hash, _)) = self.prefix_bindings.get(decl) {
+            return Some((ty.clone(), dep, *hash));
+        }
+
+        let scope_id = ei.scope_index.decl_to_scope.get(decl).cloned()?;
+        match scope_id {
+            ScopeId::Func(_) => {
+                if self.active_scopes.contains(&scope_id) {
+                    self.mark_cycle(&scope_id);
+                    return Some((Ty::Any, dep, 0));
                 }
-                ScopeId::File(_) => {
-                    if !self.active_scopes.contains(&scope_id) {
-                        let _ = self.demand_scope(&scope_id);
-                        if let Some((ty, hash, _)) = self.prefix_bindings.get(decl) {
-                            return Some((ty.clone(), *hash));
-                        }
-                    }
-                    None
+                let info = self.demand_scope(&scope_id, false)?;
+                match &info.result {
+                    ScopeTypeResult::Func {
+                        sig, scheme_hash, ..
+                    } => Some((sig.clone(), dep, *scheme_hash)),
+                    _ => None,
                 }
             }
-        } else {
-            let (ext_ei, ext_ti) = self.external_info(fid)?;
-            let target = if ext_ti.vars.contains_key(decl) {
-                decl
-            } else if let Some(Expr::Decl(d)) = ext_ei.exports.get(decl.name()) {
-                d
-            } else {
-                return None;
-            };
-            let ext_ty = ext_ti.vars.get(target)?.as_type();
-            let def = ext_ti.simplify(ext_ty, true);
-            let hash = fingerprint_ty(&def);
-            Some((def, hash))
+            ScopeId::File(_) => {
+                if !self.active_scopes.contains(&scope_id) {
+                    let _ = self.demand_scope(&scope_id, false);
+                    if let Some((ty, hash, _)) = self.prefix_bindings.get(decl) {
+                        return Some((ty.clone(), dep, *hash));
+                    }
+                }
+                None
+            }
         }
     }
 
@@ -663,12 +840,8 @@ impl ScopeOracle for ComponentScopeDriver<'_> {
         &mut self,
         fid: TypstFileId,
         name: &Interned<str>,
-    ) -> Option<(Option<DeclExpr>, Ty, u128)> {
-        let ext_ei = if let Some(ei) = self.env.exprs.get(&fid) {
-            ei.clone()
-        } else {
-            self.env.expr_info(self.current_fid, fid)?
-        };
+    ) -> Option<(Option<DeclExpr>, Ty, ScopeDep, u128)> {
+        let ext_ei = self.expr_info(fid)?;
         let ext_expr = ext_ei.exports.get(name)?.clone();
         let target_decl = match &ext_expr {
             Expr::Decl(d) => Some(d.clone()),
@@ -679,66 +852,49 @@ impl ScopeOracle for ComponentScopeDriver<'_> {
             _ => None,
         };
 
+        let mod_dep = ScopeDep::ModuleExport {
+            fid,
+            name: name.clone(),
+        };
+
         if let Some(target) = target_decl {
             if matches!(target.as_ref(), Decl::Module(_)) {
                 let ty = Ty::Builtin(BuiltinTy::Module(target.clone()));
                 let hash = fingerprint_ty(&ty);
-                return Some((Some(target), ty, hash));
+                return Some((Some(target), ty, mod_dep, hash));
             }
-            if let Some((scheme, hash)) = self.scheme_of(&target) {
-                return Some((Some(target), scheme.body.clone(), hash));
+            if let Some((scheme, dep, hash)) = self.scheme_of(&target) {
+                return Some((Some(target), scheme.body.clone(), dep, hash));
             }
-            if let Some((ty, hash)) = self.binding_type_of(&target) {
-                return Some((Some(target), ty, hash));
+            if let Some((ty, dep, hash)) = self.binding_type_of(&target) {
+                return Some((Some(target), ty, dep, hash));
             }
-            return Some((Some(target), Ty::Any, 0));
+            return Some((Some(target), Ty::Any, mod_dep, 0));
         }
 
         // Non-declaration export expression (literal, dict, type, etc.).
-        if self.env.component.contains(&fid) {
-            let file_sid = ScopeId::File(fid);
-            if !self.active_scopes.contains(&file_sid) {
-                let file_info = self.demand_scope(&file_sid)?;
-                if let ScopeTypeResult::File { named_exports, .. } = &file_info.result
-                    && let Some(ty) = named_exports.get(name)
-                {
-                    return Some((None, ty.clone(), fingerprint_ty(ty)));
-                }
+        let file_sid = ScopeId::File(fid);
+        if !self.active_scopes.contains(&file_sid) {
+            let file_info = self.demand_scope(&file_sid, false)?;
+            if let ScopeTypeResult::File { named_exports, .. } = &file_info.result
+                && let Some(ty) = named_exports.get(name)
+            {
+                return Some((None, ty.clone(), mod_dep, fingerprint_ty(ty)));
             }
-            None
-        } else {
-            let (_, ext_ti) = self.external_info(fid)?;
-            let ty = ext_ti.exports.get(name)?.clone();
-            let def = ext_ti.simplify(ty, true);
-            let hash = fingerprint_ty(&def);
-            Some((None, def, hash))
         }
+        None
     }
 
     fn var_docs_of(&mut self, decl: &DeclExpr) -> Option<Arc<UntypedDefDocs>> {
         let fid = decl.file_id()?;
-        if self.env.component.contains(&fid) {
-            let scope_id = self
-                .env
-                .exprs
-                .get(&fid)?
-                .scope_index
-                .decl_to_scope
-                .get(decl)?
-                .clone();
-            self.scope_cache
-                .get(&scope_id)
-                .and_then(|info| info.var_docs.get(decl).cloned())
-        } else {
-            let (ext_ei, ext_ti) = self.external_info(fid)?;
-            ext_ti.var_docs.get(decl).cloned().or_else(|| {
-                if let Some(Expr::Decl(target)) = ext_ei.exports.get(decl.name()) {
-                    ext_ti.var_docs.get(target).cloned()
-                } else {
-                    None
-                }
-            })
+        let ei = self.expr_info(fid)?;
+        let scope_id = ei.scope_index.decl_to_scope.get(decl)?.clone();
+        if let Some(info) = self.local_scopes.get(&scope_id) {
+            return info.var_docs.get(decl).cloned();
         }
+        self.ctx
+            .current_scope_type(&scope_id)
+            .and_then(|c| c.info.var_docs.get(decl).cloned())
     }
 
     fn publish_prefix_binding(
@@ -839,14 +995,30 @@ fn partition_scope_vars(
     (local_vars, external_vars)
 }
 
-fn finalize_deps(recorded: FxHashMap<DeclExpr, u128>) -> Vec<(DeclExpr, u128)> {
-    let mut deps: Vec<(DeclExpr, u128)> = recorded.into_iter().collect();
-    deps.sort_by(|(a, _), (b, _)| a.cmp(b));
-    deps
+fn finalize_deps(recorded: FxHashMap<ScopeDep, u128>) -> Vec<(ScopeDep, u128)> {
+    recorded.into_iter().collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use tinymist_project::WorldComputeGraph;
+    use tinymist_world::ShadowApi;
+    use typst::foundations::Bytes;
+    use typst::syntax::Source;
+
+    use crate::analysis::Analysis;
+
+    fn scope_misses_for(analysis: &Analysis, src: &Source) -> u64 {
+        let key = format!("{:?}", src.id()).replace('\\', "/");
+        analysis
+            .report_query_stats_json()
+            .into_iter()
+            .find(|e| e.query == "scope_type_check" && e.file.as_deref() == Some(key.as_str()))
+            .map(|e| e.missing)
+            .unwrap_or(0)
+    }
 
     #[test]
     fn file_scope_sequential_let_exports_no_false_cycle_and_preserves_shadowing() {
@@ -873,7 +1045,7 @@ mod tests {
                 let out1_desc = format!("{out1_ty:?}");
                 assert!(
                     out1_desc.contains("2") && !out1_desc.contains("shadowed"),
-                    "expected out1 to resolve to Int(2) via sequential prefix export, got: {out1_desc}"
+                    "expected out1 to resolve to 2 via sequential prefix export, got: {out1_desc}"
                 );
 
                 let out2 = info
@@ -926,7 +1098,7 @@ mod tests {
                 );
 
                 // Strictly read-only: calling `id(42)` and `id("hello")` from
-                // other scopes must NOT pollute `id`'s parameter `x`!
+                // other scopes must NOT pollute `id`'s parameter `x`.
                 let x_param = info
                     .vars
                     .values()
@@ -968,6 +1140,144 @@ mod tests {
                     "expected mutually recursive even(4) to yield bool, got: {res_desc}"
                 );
             });
+        });
+    }
+
+    #[test]
+    fn intra_file_edit_isolates_sibling_func_scopes() {
+        let rev1 = r#"
+#let fn_a(x) = (a: x + 1)
+#let fn_b(y) = (b: y * 2)
+#let fn_c(z) = (c: z - 3)
+"#;
+        let rev2 = r#"
+#let fn_a(x) = (a: x + 1)
+#let fn_b(y) = {
+  // added lines shifting fn_c spans
+  let tmp = y * 3
+  (b: tmp, extra: true)
+}
+#let fn_c(z) = (c: z - 3)
+"#;
+
+        crate::tests::run_with_sources(rev1, |verse, path| {
+            let analysis = Arc::new(Analysis::default());
+
+            // Revision 1: cold check all scopes (FileScope + 3 FuncScopes = 4 misses).
+            let misses_after_rev1 = {
+                let g1 = WorldComputeGraph::from_world(verse.snapshot());
+                let ctx1 = analysis.enter_(g1, analysis.lock_revision(None));
+                let src1 = ctx1.source_by_path(&path).unwrap();
+                let _ = ctx1.shared_().type_check(&src1);
+                scope_misses_for(&analysis, &src1)
+            };
+            assert_eq!(
+                misses_after_rev1, 4,
+                "expected 4 initial scope misses (File + fn_a + fn_b + fn_c)"
+            );
+
+            // Edit ONLY fn_b (shifting fn_c's byte offsets & spans) and advance revision.
+            verse
+                .map_shadow(&path, Bytes::from_string(rev2.to_owned()))
+                .unwrap();
+            verse.increment_revision(|_| {});
+
+            // Revision 2: ONLY fn_b should recompute; FileScope, fn_a, and fn_c
+            // must all hit early-cutoff (delta misses == 1).
+            let misses_after_rev2 = {
+                let g2 = WorldComputeGraph::from_world(verse.snapshot());
+                let ctx2 = analysis.enter_(g2, analysis.lock_revision(None));
+                let src2 = ctx2.source_by_path(&path).unwrap();
+                let _ = ctx2.shared_().type_check(&src2);
+                scope_misses_for(&analysis, &src2)
+            };
+            assert_eq!(
+                misses_after_rev2 - misses_after_rev1,
+                1,
+                "editing fn_b must recompute ONLY fn_b (0 misses for FileScope, fn_a, fn_c), got delta={}",
+                misses_after_rev2 - misses_after_rev1
+            );
+        });
+    }
+
+    #[test]
+    fn cross_file_early_cutoff_stops_at_unchanged_poly_scheme() {
+        let sources = r#"
+// path: helper.typ
+#let helper(x) = {
+  let tmp = x + 1
+  x
+}
+-----
+// path: main.typ
+#import "helper.typ": helper
+
+#let use_helper() = helper(42)
+#let out = use_helper()
+"#;
+        let helper_v2 = r#"
+// inserted comment shifting every span in helper.typ
+#let helper(x) = {
+  let tmp = x + 999
+  let extra = tmp * 2
+  x
+}
+"#;
+
+        crate::tests::run_with_sources(sources, |verse, path| {
+            let helper_path = path.parent().unwrap().join("helper.typ");
+            let analysis = Arc::new(Analysis::default());
+
+            // Revision 1: cold check main.typ (demands helper.typ::helper).
+            let (main_misses_1, helper_misses_1) = {
+                let g1 = WorldComputeGraph::from_world(verse.snapshot());
+                let ctx1 = analysis.enter_(g1, analysis.lock_revision(None));
+                let main_src = ctx1.source_by_path(&path).unwrap();
+                let helper_src = ctx1.source_by_path(&helper_path).unwrap();
+                let info = ctx1.shared_().type_check(&main_src);
+                let out = info
+                    .vars
+                    .values()
+                    .find(|v| v.name().as_ref() == "out")
+                    .expect("out must exist");
+                assert!(format!("{:?}", info.simplify(out.as_type(), false)).contains("42"));
+                (
+                    scope_misses_for(&analysis, &main_src),
+                    scope_misses_for(&analysis, &helper_src),
+                )
+            };
+            assert!(main_misses_1 >= 2);
+            assert!(helper_misses_1 >= 1);
+
+            // Edit helper.typ body without changing helper's PolyScheme (`forall x. (x) => x`).
+            verse
+                .map_shadow(&helper_path, Bytes::from_string(helper_v2.to_owned()))
+                .unwrap();
+            verse.increment_revision(|_| {});
+
+            // Revision 2: helper::helper re-checks, produces identical scheme_hash,
+            // and main.typ hits 100% early-cutoff (0 new scope misses in main.typ!).
+            let (main_misses_2, helper_misses_2) = {
+                let g2 = WorldComputeGraph::from_world(verse.snapshot());
+                let ctx2 = analysis.enter_(g2, analysis.lock_revision(None));
+                let main_src = ctx2.source_by_path(&path).unwrap();
+                let helper_src = ctx2.source_by_path(&helper_path).unwrap();
+                let _ = ctx2.shared_().type_check(&main_src);
+                (
+                    scope_misses_for(&analysis, &main_src),
+                    scope_misses_for(&analysis, &helper_src),
+                )
+            };
+            assert_eq!(
+                helper_misses_2 - helper_misses_1,
+                1,
+                "edited helper::helper should recompute once"
+            );
+            assert_eq!(
+                main_misses_2 - main_misses_1,
+                0,
+                "main.typ must have 0 scope recomputations via cross-file early-cutoff!"
+            );
         });
     }
 }

@@ -53,7 +53,11 @@ impl CompletionPair<'_, '_, '_> {
     #[typst_macros::time]
     pub fn scope_defs(&mut self) -> Option<Defines> {
         let mut defines = Defines {
-            types: self.worker.ctx.type_check(&self.cursor.source),
+            types: self
+                .worker
+                .ctx
+                .shared_()
+                .type_check_scope_at(&self.cursor.source, self.cursor.leaf.span()),
             defines: Default::default(),
             docs: Default::default(),
         };
@@ -200,6 +204,11 @@ fn analyze_import_source(ctx: &LocalContext, types: &TypeInfo, s: ast::Expr) -> 
         && !matches!(res.value(), Some(Value::Str(..)))
     {
         return Some(types.simplify(res, false));
+    }
+    if let Some(res) = ctx.shared_().simplified_type_of_span(s.span())
+        && !matches!(res.value(), Some(Value::Str(..)))
+    {
+        return Some(res);
     }
 
     ctx.module_term_by_syntax(s.to_untyped(), false)

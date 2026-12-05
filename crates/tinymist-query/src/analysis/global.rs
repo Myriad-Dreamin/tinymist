@@ -13,8 +13,8 @@ use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use rustc_hash::FxHashMap;
 use tinymist_analysis::docs::DocString;
 use tinymist_analysis::stats::{AllocStats, QueryStatReportEntry};
-use tinymist_analysis::syntax::classify_def_loosely;
-use tinymist_analysis::ty::{BuiltinTy, InsTy, term_value};
+use tinymist_analysis::syntax::{ScopeId, classify_def_loosely};
+use tinymist_analysis::ty::{BuiltinTy, InsTy, ScopeTypeInfo, ScopeTypeResult, term_value};
 use tinymist_analysis::{analyze_expr_, analyze_import_};
 use tinymist_lint::{KnownIssues, LintInfo};
 use tinymist_project::{LspComputeGraph, LspWorld, TaskWhen};
@@ -35,8 +35,8 @@ use typst_shim::eval::{Eval, eval_compat};
 use typst_shim::syntax::VirtualPathExt;
 
 use super::{
-    AnalysisComponent, ComponentCoordinator, DependencyAdmission, ExprStage, LspQuerySnapshot,
-    type_check_component,
+    AnalysisComponent, CachedScopeType, ComponentCoordinator, DependencyAdmission, ExprStage,
+    LspQuerySnapshot, scope_type_check, single_scope_type_info, type_check_file_incremental,
 };
 use crate::adt::revision::{RevisionLock, RevisionManager, RevisionManagerLike, RevisionSlot};
 use crate::analysis::prelude::*;
@@ -526,9 +526,7 @@ impl LocalContext {
     }
 
     pub(crate) fn type_of_span(&mut self, s: Span) -> Option<Ty> {
-        let scheme = self.type_check_by_id(s.id()?);
-        let ty = scheme.type_of_span(s)?;
-        Some(scheme.simplify(ty, false))
+        self.shared.simplified_type_of_span(s)
     }
 
     pub(crate) fn def_docs(&mut self, def: &Definition) -> Option<DefDocs> {
@@ -934,6 +932,7 @@ impl SharedContext {
     /// type results. The component membership is included separately from its
     /// transitive condensation-DAG closure, so a changed SCC partition also
     /// invalidates the batch.
+    #[allow(dead_code)]
     fn type_component_fingerprint(
         self: &Arc<Self>,
         component: &AnalysisComponent,
@@ -1075,7 +1074,60 @@ impl SharedContext {
         }
     }
 
-    /// Gets the type check information of a source file.
+    /// Looks up a scope already verified/computed in the current revision.
+    pub(super) fn current_scope_type(&self, scope_id: &ScopeId) -> Option<CachedScopeType> {
+        self.slot.scope_types.current(scope_id)
+    }
+
+    /// Looks up a scope from an earlier revision for early-cutoff validation.
+    pub(super) fn previous_scope_type(&self, scope_id: &ScopeId) -> Option<CachedScopeType> {
+        self.slot.scope_types.previous(scope_id)
+    }
+
+    /// Publishes or upgrades a verified scope result for the current revision.
+    pub(super) fn publish_scope_type(
+        &self,
+        scope_id: ScopeId,
+        entry: CachedScopeType,
+    ) -> CachedScopeType {
+        self.slot.scope_types.replace(scope_id, entry)
+    }
+
+    /// Marks `fid` as having executed at least one scope miss in this revision.
+    /// Returns `true` on the first miss for `fid` so `type_check` stats count
+    /// once per file per revision.
+    pub(super) fn mark_file_type_checked(&self, fid: TypstFileId) -> bool {
+        self.slot.type_checked_files.insert(fid, ()).is_none()
+    }
+
+    /// Demands a single scope (`FileScope` or `FuncScope`) on demand using the
+    /// per-scope incremental cache with dependency-interface early-cutoff.
+    pub(crate) fn scope_type_check(
+        self: &Arc<Self>,
+        scope_id: &ScopeId,
+        need_fresh_spans: bool,
+    ) -> Option<Arc<ScopeTypeInfo>> {
+        scope_type_check(self.clone(), scope_id, need_fresh_spans)
+    }
+
+    /// Demands ONLY the single scope enclosing `span` (plus its transitive
+    /// read-only dependencies via early-cutoff) and returns a lightweight
+    /// single-scope [`TypeInfo`] for LSP hover/completion queries.
+    pub(crate) fn type_check_scope_at(
+        self: &Arc<Self>,
+        source: &Source,
+        span: Span,
+    ) -> Arc<TypeInfo> {
+        let ei = self.expr_stage(source);
+        let scope_id = ei.scope_index.scope_at_span(source, span);
+        if let Some(scope_info) = self.scope_type_check(&scope_id, true) {
+            return single_scope_type_info(&ei, &scope_info);
+        }
+        self.type_check(source)
+    }
+
+    /// Gets the full-file compatibility type check information of a source file,
+    /// reusing every unchanged scope across revisions via early-cutoff.
     pub(crate) fn type_check(self: &Arc<Self>, source: &Source) -> Arc<TypeInfo> {
         loop {
             let component = self.analysis_component(source.id());
@@ -1091,57 +1143,22 @@ impl SharedContext {
                 continue;
             }
 
-            // Compute the dependency fingerprint before taking this component's
-            // type slot. Fingerprinting may initialize expression batches along
-            // the condensation DAG, but never waits on another type slot.
-            let fingerprint = self.type_component_fingerprint(&component, &exprs);
             let result = component
                 .type_check
                 .get_or_init(|| {
-                    let mut previous = FxHashMap::default();
-                    for &fid in component.members.iter() {
+                    let mut checked = FxHashMap::default();
+                    for &fid in component.members.iter().rev() {
                         let ei = exprs.get(&fid).unwrap_or_else(|| {
                             panic!("component expression batch is missing {fid:?}")
                         });
-                        if let Some(cache_hint) = self
-                            .slot
-                            .type_check
-                            .previous(&hash128(&(fid, fingerprint)))
-                            .filter(|prev| prev.fid == Some(fid) && prev.revision == ei.revision)
-                        {
-                            previous.insert(fid, cache_hint);
-                        }
+                        let info = type_check_file_incremental(self.clone(), ei);
+                        checked.insert(fid, info);
                     }
-                    if previous.len() != component.members.len() {
-                        // SCC members are checked in one environment and can
-                        // depend on each other's completed result. Reuse the
-                        // previous batch only when every member is reusable.
-                        previous.clear();
-                    }
-
-                    let result = type_check_component(
-                        self.clone(),
-                        &component.members,
-                        exprs.clone(),
-                        previous,
-                    );
-
-                    Arc::new(result)
+                    Arc::new(checked)
                 })
                 .clone();
 
-            // Publish history only after the complete current batch is ready.
-            // The ownership check and the publication run in one critical
-            // section so a merged-away owner never publishes an obsolete
-            // batch.
-            let published = self.slot.components.commit_current(&component, |_deps| {
-                for (&fid, info) in result.iter() {
-                    self.slot
-                        .type_check
-                        .publish(hash128(&(fid, fingerprint)), info.clone());
-                }
-            });
-            if published.is_none() {
+            if !component.is_current() {
                 continue;
             }
 
@@ -1276,6 +1293,35 @@ impl SharedContext {
         source: &Source,
         span: Span,
     ) -> Option<(Arc<TypeInfo>, Ty)> {
+        let ei = self.expr_stage(source);
+        let scope_id = ei.scope_index.scope_at_span(source, span);
+
+        // 1. Try cached scope first without forcing span refresh (handles
+        //    unchanged files and top-level `FuncScope` decl spans with 0 work!).
+        if let Some(scope_info) = self.scope_type_check(&scope_id, false) {
+            if let Some(ty) = scope_info.type_of_span(span) {
+                return Some((single_scope_type_info(&ei, &scope_info), ty));
+            }
+            if let ScopeTypeResult::Func { sig, .. } = &scope_info.result
+                && ei
+                    .scope_index
+                    .scopes
+                    .get(&scope_id)
+                    .and_then(|b| b.decl.as_ref())
+                    .is_some_and(|d| d.span() == span)
+            {
+                return Some((single_scope_type_info(&ei, &scope_info), sig.clone()));
+            }
+        }
+
+        // 2. Refresh ONLY this single scope if spans shifted after an edit.
+        if let Some(scope_info) = self.scope_type_check(&scope_id, true)
+            && let Some(ty) = scope_info.type_of_span(span)
+        {
+            return Some((single_scope_type_info(&ei, &scope_info), ty));
+        }
+
+        // 3. Fallback for spans not contained in the resolved scope mapping.
         let ti = self.type_check(source);
         let ty = ti.type_of_span(span)?;
         Some((ti, ty))
@@ -1284,7 +1330,7 @@ impl SharedContext {
     pub(crate) fn post_type_of_node(self: &Arc<Self>, node: LinkedNode) -> Option<Ty> {
         let id = node.span().id()?;
         let source = self.source_by_id(id).ok()?;
-        let ty_chk = self.type_check(&source);
+        let ty_chk = self.type_check_scope_at(&source, node.span());
 
         let ty = post_type_check(self.clone(), &ty_chk, node.clone())
             .or_else(|| ty_chk.type_of_span(node.span()))?;
@@ -1566,6 +1612,31 @@ impl<K, V> IncrCacheMap<K, V> {
         })
     }
 
+    /// Returns a value already computed or verified in the current revision.
+    fn current(&self, key: &K) -> Option<V>
+    where
+        K: Eq + Hash,
+        V: Clone,
+    {
+        let next = self.next.lock().get(key).cloned();
+        next.and_then(|slot| slot.get().cloned())
+    }
+
+    /// Publishes or replaces a completed value for the current revision (used
+    /// when upgrading an early-cutoff scope entry with freshly computed spans).
+    fn replace(&self, key: K, value: V) -> V
+    where
+        K: Clone + Eq + Hash,
+        V: Clone,
+    {
+        let slot = DeferredCompute::default();
+        let _ = slot.get_or_init(|| value.clone());
+        self.next.lock().insert(key.clone(), slot);
+        let global = self.global.lock();
+        global.insert(key, (self.revision, value.clone()));
+        value
+    }
+
     /// Publishes a completed value for this revision.
     fn publish(&self, key: K, value: V) -> V
     where
@@ -1841,7 +1912,10 @@ struct AnalysisRevSlot {
     revision: usize,
     components: ComponentCoordinator,
     expr_stage: IncrCacheMap<u128, ExprInfo>,
+    #[allow(dead_code)]
     type_check: IncrCacheMap<u128, Arc<TypeInfo>>,
+    scope_types: IncrCacheMap<ScopeId, CachedScopeType>,
+    type_checked_files: FxDashMap<TypstFileId, ()>,
     lint: IncrCacheMap<u128, LintInfo>,
 }
 
@@ -1853,6 +1927,8 @@ impl AnalysisRevSlot {
             components: ComponentCoordinator::default(),
             expr_stage: self.expr_stage.crawl(revision),
             type_check: self.type_check.crawl(revision),
+            scope_types: self.scope_types.crawl(revision),
+            type_checked_files: FxDashMap::default(),
             lint: self.lint.crawl(revision),
         }
     }
