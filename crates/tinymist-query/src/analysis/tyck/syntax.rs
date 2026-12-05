@@ -120,11 +120,36 @@ impl TypeChecker<'_> {
 
     fn check_block(&mut self, exprs: &Interned<Vec<Expr>>) -> Ty {
         let mut joiner = Joiner::default();
+        let saved_flow = self.flow_env.clone();
 
         for child in exprs.iter() {
-            joiner.join(self.check(child));
+            let child_ty = self.check(child);
+            // Early-exit guard narrowing: if one branch of an `if` terminates
+            // (`return` / `panic` / `break` / `continue`), narrow subsequent
+            // statements in this block with the surviving branch's predicate.
+            if let Expr::Conditional(if_expr) = child
+                && let Ty::If(if_ty) = &child_ty
+            {
+                let then_term = Joiner::split_control(if_ty.then.as_ref().clone()).terminal;
+                let else_term = Joiner::split_control(if_ty.else_.as_ref().clone()).terminal;
+                if then_term != else_term {
+                    let bn = self.extract_branch_narrowing(&if_expr.cond);
+                    if then_term {
+                        self.apply_narrowing(bn.else_env);
+                    } else {
+                        self.apply_narrowing(bn.then_env);
+                    }
+                }
+            } else {
+                let assert_narrow = self.extract_assert_narrowing(child);
+                if !assert_narrow.is_empty() {
+                    self.apply_narrowing(assert_narrow);
+                }
+            }
+            joiner.join(child_ty);
         }
 
+        self.flow_env = saved_flow;
         joiner.finalize()
     }
 
@@ -462,9 +487,29 @@ impl TypeChecker<'_> {
 
     fn check_binary(&mut self, binary: &Interned<BinExpr>) -> Ty {
         let op = binary.op;
-        let [lhs, rhs] = binary.operands();
-        let lhs = self.check(lhs);
-        let rhs = self.check(rhs);
+        let [lhs_expr, rhs_expr] = binary.operands();
+        let is_assign_op = matches!(
+            op,
+            ast::BinOp::Assign
+                | ast::BinOp::AddAssign
+                | ast::BinOp::SubAssign
+                | ast::BinOp::MulAssign
+                | ast::BinOp::DivAssign
+        );
+        // For assignments, check RHS first (before invalidating LHS narrowing)
+        // and resolve LHS without flow narrowing so the underlying Var is updated.
+        let (lhs, rhs) = if is_assign_op {
+            let rhs = self.check(rhs_expr);
+            if let Some(decl) = Self::extract_ref_decl(lhs_expr) {
+                self.flow_env.remove(&decl);
+            }
+            let lhs = self.check(lhs_expr);
+            (lhs, rhs)
+        } else {
+            let lhs = self.check(lhs_expr);
+            let rhs = self.check(rhs_expr);
+            (lhs, rhs)
+        };
 
         match op {
             ast::BinOp::Add | ast::BinOp::Sub | ast::BinOp::Mul | ast::BinOp::Div => {}
@@ -486,25 +531,54 @@ impl TypeChecker<'_> {
             ast::BinOp::Assign => {
                 self.check_assignable(&lhs, &rhs);
                 self.constrain_assignment(&lhs, &rhs);
+                return Ty::Builtin(BuiltinTy::None);
             }
             ast::BinOp::AddAssign
             | ast::BinOp::SubAssign
             | ast::BinOp::MulAssign
             | ast::BinOp::DivAssign => {
                 self.check_assignable(&lhs, &rhs);
+                return Ty::Builtin(BuiltinTy::None);
             }
         }
 
-        if op == ast::BinOp::Add
-            && let Ty::Value(lhs_val) = &lhs
-            && let Ty::Value(rhs_val) = &rhs
-            && let Value::Str(lhs_str) = &lhs_val.val
-            && let Value::Str(rhs_str) = &rhs_val.val
-        {
-            let mut combined = EcoString::with_capacity(lhs_str.len() + rhs_str.len());
-            combined.push_str(lhs_str.as_str());
-            combined.push_str(rhs_str.as_str());
-            return Ty::Value(InsTy::new(Value::Str(combined.into())));
+        if op == ast::BinOp::Add {
+            if let Ty::Value(lhs_val) = &lhs
+                && let Ty::Value(rhs_val) = &rhs
+                && let Value::Str(lhs_str) = &lhs_val.val
+                && let Value::Str(rhs_str) = &rhs_val.val
+            {
+                let mut combined = EcoString::with_capacity(lhs_str.len() + rhs_str.len());
+                combined.push_str(lhs_str.as_str());
+                combined.push_str(rhs_str.as_str());
+                return Ty::Value(InsTy::new(Value::Str(combined.into())));
+            }
+            // Dictionary extension `d1 + d2` -> merged `Dict` or `WithRecord`.
+            match (&lhs, &rhs) {
+                (Ty::Dict(l), Ty::Dict(r)) => {
+                    return Ty::Dict(l.merge_override(r));
+                }
+                (Ty::WithRecord(ext), Ty::Dict(r)) => {
+                    return Ty::WithRecord(RecordExtTy::new(
+                        ext.base.clone(),
+                        ext.fields.merge_override(r),
+                    ));
+                }
+                (_, Ty::Dict(r)) if lhs.is_dict() || matches!(&lhs, Ty::Var(_)) => {
+                    let base = self.shallow_lower_bound(lhs.clone());
+                    if let Ty::Dict(l) = base {
+                        return Ty::Dict(l.merge_override(r));
+                    }
+                    return Ty::WithRecord(RecordExtTy::new(lhs.into(), r.clone()));
+                }
+                (Ty::Tuple(a), Ty::Tuple(b)) if a.len() + b.len() <= 64 => {
+                    let mut elems = Vec::with_capacity(a.len() + b.len());
+                    elems.extend(a.iter().cloned());
+                    elems.extend(b.iter().cloned());
+                    return Ty::Tuple(elems.into());
+                }
+                _ => {}
+            }
         }
 
         Ty::Binary(TypeBinary::new(op, lhs, rhs))
@@ -843,7 +917,9 @@ impl TypeChecker<'_> {
             self.live_input_vars.insert(def.clone());
         }
 
+        let saved_flow = std::mem::take(&mut self.flow_env);
         let body = Self::function_return_type(self.check(&func.body));
+        self.flow_env = saved_flow;
         let res_ty = if let Some(annotated) = &docstring.res_ty {
             self.constrain(&body, annotated);
             self.function_annotated_return_type(body, annotated)
@@ -900,15 +976,21 @@ impl TypeChecker<'_> {
         }
     }
 
-    fn function_annotated_return_type(&self, body: Ty, annotated: &Ty) -> Ty {
-        let body_is_open = matches!(
-            &body,
+    fn is_open_return_body(ty: &Ty) -> bool {
+        match ty {
             Ty::Any
-                | Ty::Builtin(
-                    BuiltinTy::None | BuiltinTy::FlowNone | BuiltinTy::Undef | BuiltinTy::Never,
-                )
-        );
-        if !body_is_open || !self.annotation_has_information(annotated) {
+            | Ty::Builtin(
+                BuiltinTy::None | BuiltinTy::FlowNone | BuiltinTy::Undef | BuiltinTy::Never,
+            ) => true,
+            Ty::If(if_ty) => {
+                Self::is_open_return_body(&if_ty.then) && Self::is_open_return_body(&if_ty.else_)
+            }
+            _ => false,
+        }
+    }
+
+    fn function_annotated_return_type(&self, body: Ty, annotated: &Ty) -> Ty {
+        if !Self::is_open_return_body(&body) || !self.annotation_has_information(annotated) {
             return body;
         }
 
@@ -1048,6 +1130,7 @@ impl TypeChecker<'_> {
             .then(|| Ty::Var(self.get_var(&r.decl)));
         let of = of.or_else(|| r.root.as_ref().map(|of| self.check(of)));
         let of = of.or_else(|| r.term.clone());
+        let of = of.map(|ty| self.narrow_var_ty(&r.decl, ty));
         if let Some((s, of)) = s.zip(of.as_ref()) {
             self.info.witness_at_most(s, of.clone());
         }
@@ -1092,11 +1175,20 @@ impl TypeChecker<'_> {
 
     fn check_conditional(&mut self, if_expr: &Interned<IfExpr>) -> Ty {
         let cond = self.check(&if_expr.cond);
+        let bn = self.extract_branch_narrowing(&if_expr.cond);
+        let saved_flow = self.flow_env.clone();
         let branch_live_input_vars = self.live_input_vars.clone();
+
+        self.apply_narrowing(bn.then_env);
         let then = self.check(&if_expr.then);
         let then_live_input_vars = self.live_input_vars.clone();
+
+        self.flow_env = saved_flow.clone();
         self.live_input_vars = branch_live_input_vars;
+        self.apply_narrowing(bn.else_env);
         let else_ = self.check(&if_expr.else_);
+
+        self.flow_env = saved_flow;
         // The current value can still be the input if either branch leaves it untouched.
         self.live_input_vars.extend(then_live_input_vars);
 

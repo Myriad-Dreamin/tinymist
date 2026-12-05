@@ -1641,9 +1641,14 @@ mod tests {
 #import "canvas.typ": canvas
 #import "grouping.typ": get-ctx
 
-#canvas(get-ctx(user-ctx => {
-  user-ctx.version
-}))
+#let line(a, b) = ((ctx => (ctx: ctx, drawables: ())),)
+
+#canvas({
+  line((0, 0), (1, 1))
+  get-ctx(user-ctx => {
+    user-ctx.version
+  })
+})
 "#;
 
         crate::tests::run_with_sources(source, |verse, path| {

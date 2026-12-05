@@ -17,11 +17,13 @@ use crate::{
 
 mod apply;
 mod docs;
+mod flow;
 mod select;
 mod solver;
 mod syntax;
 
 pub(crate) use apply::*;
+pub(crate) use flow::*;
 pub(crate) use select::*;
 pub(crate) use solver::*;
 
@@ -179,6 +181,7 @@ fn type_check(ei: ExprInfo, env: &mut TypeEnv) -> Arc<TypeInfo> {
         live_input_vars: Default::default(),
         input_contract_bounds: Default::default(),
         solver: SolverState::default(),
+        flow_env: Default::default(),
     };
 
     let type_check_start = tinymist_std::time::Instant::now();
@@ -233,6 +236,7 @@ pub(crate) struct TypeChecker<'a> {
     live_input_vars: FxHashSet<DeclExpr>,
     input_contract_bounds: FxHashMap<DeclExpr, DynTypeBounds>,
     solver: SolverState,
+    flow_env: NarrowMap,
 
     env: &'a mut TypeEnv,
 }
@@ -867,9 +871,26 @@ impl TypeChecker<'_> {
                 name: binder.name.clone(),
                 def: fresh_def.clone(),
             };
+            let fresh_ubs: Vec<Ty> = bounds.ubs.clone();
             let fresh = TypeVarBounds::new(fresh, DynTypeBounds::from(bounds));
             let fresh_var = fresh.var.clone();
             self.info.vars.insert(fresh_def, fresh);
+            // Keep bidirectional Var<->Var edges intact: any variable `w` that had
+            // `binder <: w` before `binder` was overwritten must now point back to `fresh_var`.
+            for ub in fresh_ubs {
+                if let Ty::Var(w) = ub
+                    && let Some(w_entry) = self.info.vars.get(&w.def)
+                {
+                    let mut wb = w_entry.bounds.bounds().write();
+                    let new_lbs: Vec<Ty> = wb
+                        .lbs
+                        .iter()
+                        .map(|t| Self::replace_var(t.clone(), &binder, Ty::Var(fresh_var.clone())))
+                        .collect();
+                    wb.lbs = new_lbs.into_iter().collect();
+                    wb.lbs.insert_mut(Ty::Var(fresh_var.clone()));
+                }
+            }
             replacements.push((binder.clone(), fresh_var));
             scope.insert(binder.def.clone());
         }
@@ -1641,7 +1662,10 @@ impl<'a> FunctionResultantCloser<'a> {
         let ubs = bounds
             .ubs
             .iter()
-            .map(|bound| self.mutate(bound, true).unwrap_or_else(|| bound.clone()))
+            .map(|bound| match bound {
+                Ty::Var(_) => bound.clone(),
+                _ => self.mutate(bound, true).unwrap_or_else(|| bound.clone()),
+            })
             .collect();
         TypeBounds { lbs, ubs }
     }
@@ -1657,10 +1681,11 @@ impl TyMutator for FunctionResultantCloser<'_> {
         let result = match ty {
             Ty::Var(var) => {
                 if matches!(var.def.as_ref(), Decl::Generated(_))
-                    && self
-                        .vars
-                        .get(&var.def)
-                        .is_some_and(|b| b.bounds.bounds().read().lbs.is_empty())
+                    && (!pol
+                        || self
+                            .vars
+                            .get(&var.def)
+                            .is_some_and(|b| b.bounds.bounds().read().lbs.is_empty()))
                 {
                     None
                 } else {
@@ -1849,6 +1874,69 @@ impl Joiner {
         if Self::is_content_like(&self.definite) && Self::is_content_like(&child) {
             self.definite = Ty::Builtin(BuiltinTy::Content(None));
             return;
+        }
+        // Typst block collection join semantics (`{ e1; e2 }`):
+        match (&self.definite, &child) {
+            // Preserve a known tuple/array even if a sibling expression inferred `Any`
+            // (e.g. a CeTZ draw block mixing an opaque helper call with `get-ctx(...)`).
+            (Ty::Tuple(_), Ty::Any) | (Ty::Array(_), Ty::Any) => {
+                return;
+            }
+            (Ty::Tuple(a), Ty::Tuple(b)) => {
+                if a.len() + b.len() <= 64 {
+                    let mut elems = Vec::with_capacity(a.len() + b.len());
+                    elems.extend(a.iter().cloned());
+                    elems.extend(b.iter().cloned());
+                    self.definite = Ty::Tuple(elems.into());
+                } else {
+                    let merged: Vec<Ty> = a.iter().chain(b.iter()).cloned().collect();
+                    let elem = Ty::from_types(merged.into_iter());
+                    self.definite = Ty::Array(elem.into());
+                }
+                return;
+            }
+            (Ty::Tuple(a), Ty::Array(b)) => {
+                let mut elems = Vec::with_capacity(a.len() + 1);
+                elems.extend(a.iter().cloned());
+                elems.push(Ty::Unary(TypeUnary::new(
+                    UnaryOp::Spread,
+                    Ty::Array(b.clone()),
+                )));
+                self.definite = Ty::Tuple(elems.into());
+                return;
+            }
+            (Ty::Array(a), Ty::Tuple(b)) => {
+                let mut elems = Vec::with_capacity(b.len() + 1);
+                elems.push(Ty::Unary(TypeUnary::new(
+                    UnaryOp::Spread,
+                    Ty::Array(a.clone()),
+                )));
+                elems.extend(b.iter().cloned());
+                self.definite = Ty::Tuple(elems.into());
+                return;
+            }
+            (Ty::Array(a), Ty::Array(b)) => {
+                let elem = Ty::from_types([a.as_ref().clone(), b.as_ref().clone()].into_iter());
+                self.definite = Ty::Array(elem.into());
+                return;
+            }
+            (Ty::Dict(a), Ty::Dict(b)) => {
+                self.definite = Ty::Dict(a.merge_override(b));
+                return;
+            }
+            (Ty::WithRecord(a), Ty::Dict(b)) => {
+                self.definite =
+                    Ty::WithRecord(RecordExtTy::new(a.base.clone(), a.fields.merge_override(b)));
+                return;
+            }
+            (Ty::Dict(a), Ty::WithRecord(b)) => {
+                self.definite = Ty::WithRecord(RecordExtTy::new(
+                    Ty::Dict(a.clone()).into(),
+                    b.fields.clone(),
+                ));
+                return;
+            }
+            _ => {}
         }
 
         match (child, &self.definite) {
