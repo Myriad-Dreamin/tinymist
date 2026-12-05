@@ -30,16 +30,30 @@ const MAX_CYCLE_ITERS: usize = 2;
 pub(super) const MAX_OUTGOING_CALLS_PER_CALLEE: usize = 8;
 
 /// Cached per-scope type-checking entry stored in `AnalysisRevSlot::scope_types`.
+/// Summary of a mutual-recursion cycle SCC closed at a cycle-root scope,
+/// enabling exact cycle-free early-cutoff validation on subsequent revisions
+/// without publishing degraded open-cycle results for non-root members.
+#[derive(Clone)]
+pub(crate) struct CycleSccSummary {
+    /// `(member_scope_id, body_fingerprint)` for every non-root cycle member
+    /// visited while computing the root scope.
+    pub members: Arc<[(ScopeId, u128)]>,
+    /// Deduplicated external dependencies leaving the cycle SCC (`root ∪ members`).
+    pub ext_deps: Arc<[(ScopeDep, u128)]>,
+}
+
 #[derive(Clone)]
 pub(crate) struct CachedScopeType {
     /// Revision of the owning source file when `info.mapping` spans were produced.
     pub file_revision: usize,
-    /// Span-free structural fingerprint of the scope's syntax body + docs.
+    /// Span-free structural fingerprint of the scope's syntax body.
     pub body_fingerprint: u128,
     /// Immutable per-scope type-checking output.
     pub info: Arc<ScopeTypeInfo>,
-    /// Lazily constructed single-scope `TypeInfo` view (allocated at most once
-    /// per scope per revision so repeated span queries never re-clone maps).
+    /// Non-`None` when this scope closed a mutual-recursion cycle SCC.
+    pub cycle_scc: Option<CycleSccSummary>,
+    /// Lazily materialized single-scope `TypeInfo` view (built at most once per
+    /// cached scope revision instead of once per span lookup).
     single_ti: Arc<OnceLock<Arc<TypeInfo>>>,
 }
 
@@ -49,10 +63,20 @@ impl CachedScopeType {
         body_fingerprint: u128,
         info: Arc<ScopeTypeInfo>,
     ) -> Self {
+        Self::with_cycle_scc(file_revision, body_fingerprint, info, None)
+    }
+
+    pub(crate) fn with_cycle_scc(
+        file_revision: usize,
+        body_fingerprint: u128,
+        info: Arc<ScopeTypeInfo>,
+        cycle_scc: Option<CycleSccSummary>,
+    ) -> Self {
         Self {
             file_revision,
             body_fingerprint,
             info,
+            cycle_scc,
             single_ti: Arc::new(OnceLock::new()),
         }
     }
@@ -492,6 +516,10 @@ pub(crate) struct GlobalScopeDriver {
     cycle_roots: FxHashSet<ScopeId>,
     /// Current iteration approximation for active cycle-head `FuncScope`s.
     cycle_approx: FxHashMap<ScopeId, (Arc<PolyScheme>, u128)>,
+    /// Non-root cycle members recorded during an active cycle computation:
+    /// `member_scope -> (body_fp, recorded_deps)` for building `CycleSccSummary`
+    /// once the outermost cycle root finishes.
+    cycle_member_records: FxHashMap<ScopeId, (u128, Vec<(ScopeDep, u128)>)>,
     /// Scopes currently undergoing early-cutoff dependency validation (cycle guard).
     validating: FxHashSet<ScopeId>,
 }
@@ -507,6 +535,7 @@ impl GlobalScopeDriver {
             cycle_hit_stack: Vec::new(),
             cycle_roots: FxHashSet::default(),
             cycle_approx: FxHashMap::default(),
+            cycle_member_records: FxHashMap::default(),
             validating: FxHashSet::default(),
         }
     }
@@ -632,8 +661,66 @@ impl GlobalScopeDriver {
         Some((frozen_ty, hash))
     }
 
+    /// Checks whether `dep` targets a scope contained inside `scc_set`.
+    fn dep_in_scc(&mut self, dep: &ScopeDep, scc_set: &FxHashSet<ScopeId>) -> bool {
+        match dep {
+            ScopeDep::FuncScope(sid) => scc_set.contains(sid),
+            ScopeDep::FileBinding { fid, .. } => scc_set.contains(&ScopeId::File(*fid)),
+            ScopeDep::ModuleExport { fid, name } => {
+                if scc_set.contains(&ScopeId::File(*fid)) {
+                    return true;
+                }
+                if let Some(ext_ei) = self.expr_info(*fid)
+                    && let Some(Expr::Decl(decl)) = ext_ei.exports.get(name)
+                    && let Some(sid) = ext_ei.scope_index.decl_to_scope.get(decl)
+                {
+                    return scc_set.contains(sid);
+                }
+                false
+            }
+        }
+    }
+
+    /// Builds a cycle-free [`CycleSccSummary`] for a completed cycle root
+    /// (covering both self-recursion and multi-scope mutual recursion) from
+    /// `root_deps` and the recorded non-root `cycle_member_records`.
+    fn build_cycle_scc_summary(
+        &mut self,
+        root_sid: &ScopeId,
+        root_deps: &[(ScopeDep, u128)],
+    ) -> CycleSccSummary {
+        let records = std::mem::take(&mut self.cycle_member_records);
+        let mut scc_set: FxHashSet<ScopeId> = FxHashSet::default();
+        scc_set.insert(root_sid.clone());
+        let mut members = Vec::with_capacity(records.len());
+        for (sid, (fp, _)) in &records {
+            scc_set.insert(sid.clone());
+            members.push((sid.clone(), *fp));
+        }
+
+        let mut ext_map: FxHashMap<ScopeDep, u128> = FxHashMap::default();
+        for (dep, hash) in root_deps {
+            if !self.dep_in_scc(dep, &scc_set) {
+                ext_map.entry(dep.clone()).or_insert(*hash);
+            }
+        }
+        for (_, (_, mdeps)) in records {
+            for (dep, hash) in mdeps {
+                if !self.dep_in_scc(&dep, &scc_set) {
+                    ext_map.entry(dep).or_insert(hash);
+                }
+            }
+        }
+
+        let ext_deps: Vec<(ScopeDep, u128)> = ext_map.into_iter().collect();
+        CycleSccSummary {
+            members: members.into_boxed_slice().into(),
+            ext_deps: ext_deps.into_boxed_slice().into(),
+        }
+    }
+
     /// Attempts to validate and reuse `cached` from a previous revision via
-    /// true dependency-interface early-cutoff.
+    /// true dependency-interface early-cutoff (including cycle-SCC summaries).
     fn validate_cached(
         &mut self,
         scope_id: &ScopeId,
@@ -653,10 +740,42 @@ impl GlobalScopeDriver {
         }
 
         let mut all_match = true;
-        for (dep, prev_hash) in &cached.info.deps {
-            if self.current_dep_hash(dep) != Some(*prev_hash) {
-                all_match = false;
-                break;
+        if let Some(scc) = &cached.cycle_scc {
+            // 1. Verify every non-root cycle member's span-free body fingerprint.
+            for (member_sid, prev_fp) in scc.members.iter() {
+                let Some(mei) = self.expr_info(member_sid.file_id()) else {
+                    all_match = false;
+                    break;
+                };
+                if !mei.scope_index.scopes.contains_key(member_sid) {
+                    all_match = false;
+                    break;
+                }
+                let cur_fp = mei.scope_index.scope_fingerprint(
+                    member_sid.file_id(),
+                    member_sid,
+                    &mei.docstrings,
+                );
+                if cur_fp != *prev_fp {
+                    all_match = false;
+                    break;
+                }
+            }
+            // 2. Verify every external dependency leaving the cycle SCC.
+            if all_match {
+                for (dep, prev_hash) in scc.ext_deps.iter() {
+                    if self.current_dep_hash(dep) != Some(*prev_hash) {
+                        all_match = false;
+                        break;
+                    }
+                }
+            }
+        } else {
+            for (dep, prev_hash) in &cached.info.deps {
+                if self.current_dep_hash(dep) != Some(*prev_hash) {
+                    all_match = false;
+                    break;
+                }
             }
         }
 
@@ -770,6 +889,7 @@ impl GlobalScopeDriver {
         if was_cycle_root && needs_fixpoint && matches!(scope_id, ScopeId::Func(_)) {
             let mut prev_hash = result.interface_hash();
             for _iter in 1..MAX_CYCLE_ITERS {
+                self.cycle_member_records.clear();
                 if let Some((scheme, hash)) = result.func_scheme() {
                     self.cycle_approx.insert(scope_id.clone(), (scheme, hash));
                 }
@@ -795,14 +915,21 @@ impl GlobalScopeDriver {
 
         let outer_in_cycle = self.cycle_hit_stack.last().copied().unwrap_or(false);
         if (!hit_cycle || was_cycle_root) && !outer_in_cycle {
-            let entry = CachedScopeType::new(ei.revision, body_fp, result.clone());
+            let cycle_scc =
+                was_cycle_root.then(|| self.build_cycle_scc_summary(scope_id, &result.deps));
+            let entry =
+                CachedScopeType::with_cycle_scc(ei.revision, body_fp, result.clone(), cycle_scc);
             self.ctx.publish_scope_type(scope_id.clone(), entry);
             self.local_scopes.insert(scope_id.clone(), result.clone());
             if let Some(guard) = in_flight_guard {
                 guard.complete(Some(result.clone()));
             }
-        } else if let Some(guard) = in_flight_guard {
-            guard.complete(None);
+        } else {
+            self.cycle_member_records
+                .insert(scope_id.clone(), (body_fp, result.deps.clone()));
+            if let Some(guard) = in_flight_guard {
+                guard.complete(None);
+            }
         }
 
         Some(result)
@@ -1573,6 +1700,59 @@ mod tests {
                 1,
                 "editing fn_b must recompute ONLY fn_b (0 misses for FileScope, fn_a, fn_c), got delta={}",
                 misses_after_rev2 - misses_after_rev1
+            );
+        });
+    }
+
+    #[test]
+    fn mutually_recursive_cycle_hits_early_cutoff_across_revisions() {
+        let sources = r#"
+// path: cycle.typ
+#let f(n) = if n <= 0 { 1 } else { g(n - 1) }
+#let g(n) = if n <= 0 { "done" } else { f(n - 1) }
+-----
+// path: main.typ
+#import "cycle.typ": f
+#let caller() = f(3)
+"#;
+        let main_v2 = r#"
+#import "cycle.typ": f
+#let caller() = {
+  let _ = 1 + 1
+  f(3)
+}
+"#;
+
+        crate::tests::run_with_sources(sources, |verse, path| {
+            let cycle_path = path.parent().unwrap().join("cycle.typ");
+            let analysis = Arc::new(Analysis::default());
+
+            let cycle_misses_1 = {
+                let g1 = WorldComputeGraph::from_world(verse.snapshot());
+                let ctx1 = analysis.enter_(g1, analysis.lock_revision(None));
+                let main_src = ctx1.source_by_path(&path).unwrap();
+                let cycle_src = ctx1.source_by_path(&cycle_path).unwrap();
+                let _ = ctx1.shared_().type_check(&main_src);
+                scope_misses_for(&analysis, &cycle_src)
+            };
+            assert!(cycle_misses_1 >= 1, "cold revision must check cycle.typ");
+
+            verse
+                .map_shadow(&path, Bytes::from_string(main_v2.to_owned()))
+                .unwrap();
+            verse.increment_revision(|_| {});
+
+            let cycle_misses_2 = {
+                let g2 = WorldComputeGraph::from_world(verse.snapshot());
+                let ctx2 = analysis.enter_(g2, analysis.lock_revision(None));
+                let main_src = ctx2.source_by_path(&path).unwrap();
+                let cycle_src = ctx2.source_by_path(&cycle_path).unwrap();
+                let _ = ctx2.shared_().type_check(&main_src);
+                scope_misses_for(&analysis, &cycle_src)
+            };
+            assert_eq!(
+                cycle_misses_2, cycle_misses_1,
+                "unchanged mutually-recursive cycle.typ must hit early-cutoff with 0 new misses (r1={cycle_misses_1}, r2={cycle_misses_2})"
             );
         });
     }

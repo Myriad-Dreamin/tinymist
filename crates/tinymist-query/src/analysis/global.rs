@@ -862,13 +862,22 @@ impl SharedContext {
         {
             return None;
         }
+        let is_immutable_preview_pkg = !component.members.is_empty()
+            && component
+                .members
+                .iter()
+                .all(|fid| matches!(fid.root(), typst::syntax::VirtualRoot::Package(p) if p.namespace == "preview"));
+
         // An unresolved site can select a different target even when its
         // source text is unchanged. Every member of an SCC has the same
         // condensation-DAG closure, so one query covers the complete batch.
-        if self
-            .slot
-            .components
-            .has_unresolved_dependencies(component.members[0])
+        // Versioned `@preview` packages are sandboxed from workspace files and
+        // still validate source and reachable-export hashes below.
+        if !is_immutable_preview_pkg
+            && self
+                .slot
+                .components
+                .has_unresolved_dependencies(component.members[0])
         {
             return None;
         }
@@ -909,7 +918,12 @@ impl SharedContext {
                             return None;
                         }
                     }
-                    DependencyAdmission::Unresolved | DependencyAdmission::Rejected => {
+                    DependencyAdmission::Unresolved => {
+                        if !is_immutable_preview_pkg {
+                            return None;
+                        }
+                    }
+                    DependencyAdmission::Rejected => {
                         return None;
                     }
                 }
