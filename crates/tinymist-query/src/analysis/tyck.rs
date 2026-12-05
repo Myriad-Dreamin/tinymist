@@ -122,11 +122,6 @@ impl TypeEnv {
             return self.results;
         }
 
-        for fid in members {
-            let guard = self.ctx.query_stat(*fid, "type_check");
-            guard.miss();
-        }
-
         // This mirrors dependency-first DFS while remaining independent of
         // which worker requested the component. Every member writes to the
         // same pre-created component variables, and no member reads another
@@ -137,6 +132,8 @@ impl TypeEnv {
                 .get(fid)
                 .unwrap_or_else(|| panic!("component expression batch is missing {fid:?}"))
                 .clone();
+            let guard = self.ctx.query_stat(*fid, "type_check");
+            guard.miss();
             let type_info = type_check(ei, &mut self);
             self.results.insert(*fid, type_info);
         }
@@ -2022,5 +2019,53 @@ mod function_resultant_closer_tests {
 
         assert_eq!(items.as_ref(), &[expected.clone(), scoped, expected]);
         assert_eq!(closer.visited, 2);
+    }
+}
+
+#[cfg(test)]
+mod type_check_stats_tests {
+    use typst::syntax::Source;
+
+    #[test]
+    fn type_check_stats_measure_work_across_imports() {
+        let sources = concat!(
+            "// path: tyck-stats/dep.typ\n",
+            "#let f(x) = (x, 1)\n",
+            "-----\n",
+            "// path: tyck-stats/main.typ\n",
+            "#import \"dep.typ\": f\n",
+            "#let y = f(1)\n",
+        );
+
+        crate::tests::run_with_sources(sources, |verse, path| {
+            crate::tests::run_with_ctx(verse, path, &|ctx, path| {
+                let shared = ctx.shared_();
+                let main_src = shared.source_by_path(&path).unwrap();
+                let dep_src = shared
+                    .source_by_path(&path.parent().unwrap().join("dep.typ"))
+                    .unwrap();
+
+                shared.type_check(&main_src);
+                shared.type_check(&main_src);
+
+                let stats = ctx.shared().analysis.report_query_stats_json();
+                let stat_of = |file: Option<String>| {
+                    stats
+                        .iter()
+                        .find(|e| e.query == "type_check" && e.file == file)
+                        .cloned()
+                        .unwrap()
+                };
+                let key = |src: &Source| format!("{:?}", src.id()).replace('\\', "/");
+                let main_stat = stat_of(Some(key(&main_src)));
+                let dep_stat = stat_of(Some(key(&dep_src)));
+                let total_stat = stat_of(None);
+
+                assert_eq!((main_stat.count, main_stat.missing), (1, 1));
+                assert_eq!((dep_stat.count, dep_stat.missing), (1, 1));
+                assert_eq!(total_stat.count, 2);
+                assert!(main_stat.total_ms >= dep_stat.total_ms);
+            });
+        });
     }
 }
