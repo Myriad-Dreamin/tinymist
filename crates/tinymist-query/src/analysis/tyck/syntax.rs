@@ -957,10 +957,7 @@ impl TypeChecker<'_> {
 
         self.constrain(&sig, &var);
         if matches!(func.decl.as_ref(), Decl::Func(..)) {
-            let scheme = PolyScheme::build(&self.info.vars, &sig);
-            self.info
-                .export_schemes
-                .insert(def_id.clone(), Arc::new(scheme));
+            self.info.scheme_roots.insert(def_id.clone(), sig);
             Ty::Builtin(BuiltinTy::None)
         } else {
             sig

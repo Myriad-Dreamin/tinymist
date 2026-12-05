@@ -1584,9 +1584,8 @@ impl TypeChecker<'_> {
         match callee {
             Ty::Var(v) => self
                 .info
-                .export_schemes
-                .get(&v.def)
-                .map(|s| (v.def.clone(), s.clone())),
+                .get_or_build_scheme(&v.def)
+                .map(|s| (v.def.clone(), s)),
             Ty::Union(items) => items
                 .iter()
                 .find_map(|item| self.resolve_callee_scheme(item)),

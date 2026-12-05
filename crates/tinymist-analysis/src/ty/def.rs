@@ -1562,8 +1562,16 @@ pub struct TypeInfo {
     pub revision: usize,
     /// The exported types.
     pub exports: FxHashMap<StrRef, Ty>,
-    /// Compact polymorphic type schemes for exported and local functions.
-    pub export_schemes: FxHashMap<DeclExpr, Arc<super::scheme::PolyScheme>>,
+    /// Root types eligible for lazy polymorphic scheme construction (populated
+    /// cheaply on function definitions and module exports without building
+    /// schemes upfront).
+    pub scheme_roots: FxHashMap<DeclExpr, Ty>,
+    /// External scheme providers forwarded across file imports
+    /// (`imported_decl -> (provider_type_info, provider_decl)`), resolved lazily
+    /// only when a callee is actually invoked.
+    pub external_scheme_sources: FxHashMap<DeclExpr, (Arc<TypeInfo>, DeclExpr)>,
+    /// Lazy per-declaration cache of built [`super::scheme::PolyScheme`]s.
+    export_schemes: Mutex<FxHashMap<DeclExpr, Option<Arc<super::scheme::PolyScheme>>>>,
     /// The typing on definitions.
     pub vars: FxHashMap<DeclExpr, TypeVarBounds>,
     /// The checked documentation of definitions.
@@ -1596,6 +1604,43 @@ impl TyCtx for TypeInfo {
 }
 
 impl TypeInfo {
+    /// Lazily resolves or builds the compact [`super::scheme::PolyScheme`] for
+    /// `decl`, caching the result per declaration so uncalled functions and
+    /// unused exports never pay `PolyScheme::build` cost.
+    pub fn get_or_build_scheme(&self, decl: &DeclExpr) -> Option<Arc<super::scheme::PolyScheme>> {
+        self.get_or_build_scheme_inner(decl, 0)
+    }
+
+    fn get_or_build_scheme_inner(
+        &self,
+        decl: &DeclExpr,
+        depth: usize,
+    ) -> Option<Arc<super::scheme::PolyScheme>> {
+        const MAX_PROVIDER_HOPS: usize = 8;
+        if depth >= MAX_PROVIDER_HOPS {
+            return None;
+        }
+        if let Some(cached) = self.export_schemes.lock().get(decl) {
+            return cached.clone();
+        }
+        if let Some((ext_info, ext_decl)) = self.external_scheme_sources.get(decl) {
+            let built = ext_info.get_or_build_scheme_inner(ext_decl, depth + 1);
+            return self
+                .export_schemes
+                .lock()
+                .entry(decl.clone())
+                .or_insert(built)
+                .clone();
+        }
+        let root = self.scheme_roots.get(decl)?;
+        let built = Some(Arc::new(super::scheme::PolyScheme::build(&self.vars, root)));
+        self.export_schemes
+            .lock()
+            .entry(decl.clone())
+            .or_insert(built)
+            .clone()
+    }
+
     /// Gets the type of a syntax structure.
     pub fn type_of_span(&self, site: Span) -> Option<Ty> {
         self.mapping

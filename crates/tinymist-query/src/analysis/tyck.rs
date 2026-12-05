@@ -202,14 +202,14 @@ fn type_check(ei: ExprInfo, env: &mut TypeEnv) -> Arc<TypeInfo> {
 
     for expr in checker.ei.exports.values() {
         if let Expr::Decl(decl) = expr
-            && !checker.info.export_schemes.contains_key(decl)
+            && !checker.info.scheme_roots.contains_key(decl)
+            && !checker.info.external_scheme_sources.contains_key(decl)
             && let Some(var_bounds) = checker.info.vars.get(decl)
         {
-            let scheme = PolyScheme::build(&checker.info.vars, &var_bounds.as_type());
             checker
                 .info
-                .export_schemes
-                .insert(decl.clone(), Arc::new(scheme));
+                .scheme_roots
+                .insert(decl.clone(), var_bounds.as_type());
         }
     }
 
@@ -320,7 +320,7 @@ impl TypeChecker<'_> {
         crate::log_debug_ct!("get_var {decl:?}");
         let mut imported_docs = None;
         let mut imported_input_bounds = vec![];
-        let mut imported_scheme = None;
+        let mut imported_scheme_source = None;
         let component_var = self.env.component_var(decl);
         let var = match self.info.vars.entry(decl.clone()) {
             Entry::Occupied(entry) => entry.get().var.clone(),
@@ -332,10 +332,10 @@ impl TypeChecker<'_> {
                 } else {
                     let name = decl.name().clone();
                     let init = Self::external_var_bounds(self.env, self.ei.fid, decl, &name)
-                        .map(|(bounds, docs, input_bounds, scheme)| {
+                        .map(|(bounds, docs, input_bounds, scheme_source)| {
                             imported_docs = docs;
                             imported_input_bounds = input_bounds;
-                            imported_scheme = scheme;
+                            imported_scheme_source = scheme_source;
                             bounds
                         })
                         .unwrap_or_default();
@@ -362,11 +362,11 @@ impl TypeChecker<'_> {
         if let Some(docs) = imported_docs {
             self.info.var_docs.entry(decl.clone()).or_insert(docs);
         }
-        if let Some(scheme) = imported_scheme {
+        if let Some(source) = imported_scheme_source {
             self.info
-                .export_schemes
+                .external_scheme_sources
                 .entry(decl.clone())
-                .or_insert(scheme);
+                .or_insert(source);
         }
         for bounds in imported_input_bounds {
             self.info
@@ -398,7 +398,7 @@ impl TypeChecker<'_> {
         DynTypeBounds,
         Option<Arc<UntypedDefDocs>>,
         Vec<TypeVarBounds>,
-        Option<Arc<PolyScheme>>,
+        Option<(Arc<TypeInfo>, DeclExpr)>,
     )> {
         let fid = decl.file_id()?;
         if fid == current_fid {
@@ -418,13 +418,13 @@ impl TypeChecker<'_> {
 
         let ext_ty = ext_type_info.vars.get(decl)?.as_type();
         let docs = ext_type_info.var_docs.get(decl).cloned();
-        let scheme = ext_type_info.export_schemes.get(decl).cloned();
+        let scheme_source = Some((ext_type_info.clone(), decl.clone()));
 
         let def = ext_type_info.simplify(ext_ty, true);
         let input_bounds = Self::copy_external_input_bounds(&ext_type_info, &def);
         let mut bounds = DynTypeBounds::default();
         bounds.lbs.insert_mut(def);
-        Some((bounds, docs, input_bounds, scheme))
+        Some((bounds, docs, input_bounds, scheme_source))
     }
 
     #[allow(clippy::mutable_key_type)]
