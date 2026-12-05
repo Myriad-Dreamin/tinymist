@@ -76,6 +76,26 @@ pub enum ScopeTypeResult {
     },
 }
 
+/// Span-free callee identity used to index outgoing/incoming calls across
+/// revisions even when edits shift source spans inside the callee file.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CalleeKey {
+    /// Defining file id (`None` for detached/builtin declarations).
+    pub fid: Option<TypstFileId>,
+    /// Callee symbol name.
+    pub name: StrRef,
+}
+
+impl CalleeKey {
+    /// Builds a span-free [`CalleeKey`] from a callee declaration.
+    pub fn from_decl(decl: &DeclExpr) -> Self {
+        Self {
+            fid: decl.file_id(),
+            name: decl.name().clone(),
+        }
+    }
+}
+
 /// Immutable type-checking result produced for a single [`ScopeId`].
 ///
 /// Every variable in `local_vars` is strictly owned by this scope and is never
@@ -99,10 +119,14 @@ pub struct ScopeTypeInfo {
     pub var_docs: FxHashMap<DeclExpr, Arc<UntypedDefDocs>>,
     /// Compact flat span-to-type witness table strictly inside this scope.
     pub mapping: Box<[(Span, Ty)]>,
-    /// Outgoing call arguments observed inside this scope (`callee -> args`),
-    /// consumed read-only by LSP completion/hover overlays without mutating
-    /// callees.
-    pub outgoing_calls: FxHashMap<DeclExpr, Vec<Interned<ArgsTy>>>,
+    /// Raw outgoing call arguments recorded during Layer 1 symbolic checking,
+    /// keyed span-freely by [`CalleeKey`]. Lazily simplified on demand by
+    /// Layer 2 (`simplified_outgoing_calls`), eliminating eager simplification
+    /// cost from Layer 1.
+    pub outgoing_calls: FxHashMap<CalleeKey, Vec<Interned<ArgsTy>>>,
+    /// Per-callee lazily simplified outgoing calls preserving caller parameter
+    /// references for multi-hop symbolic substitution in Layer 2.
+    pub simplified_outgoing_calls: Arc<Mutex<FxHashMap<CalleeKey, Vec<Interned<ArgsTy>>>>>,
     /// Scope-specific export result (`Func` scheme or `File` sequential exports).
     pub result: ScopeTypeResult,
 }

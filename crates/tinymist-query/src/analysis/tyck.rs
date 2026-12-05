@@ -22,15 +22,17 @@ mod scope;
 mod select;
 mod solver;
 mod syntax;
+mod witness;
 
 pub(crate) use apply::*;
 pub(crate) use flow::*;
-pub(crate) use scope::{
-    CachedScopeType, apply_callsite_arg_overlay, scope_type_check_cached,
-    type_check_file_incremental,
-};
+pub(crate) use scope::{CachedScopeType, scope_type_check_cached, type_check_file_incremental};
 pub(crate) use select::*;
 pub(crate) use solver::*;
+pub(crate) use witness::{
+    CalleeWitnessCache, ReverseCallIndex, apply_concrete_witness_overlay,
+    observed_witness_for_param,
+};
 
 /// Owns all type-check state for one stable dependency component.
 #[allow(dead_code)]
@@ -257,7 +259,7 @@ pub(crate) struct TypeChecker<'a> {
     /// Span-free dependencies queried via `scope_oracle` (`ScopeDep -> interface_hash`).
     recorded_deps: FxHashMap<ScopeDep, u128>,
     /// Outgoing call arguments observed inside this scope (`callee -> args`).
-    outgoing_calls: FxHashMap<DeclExpr, Vec<Interned<ArgsTy>>>,
+    outgoing_calls: FxHashMap<CalleeKey, Vec<Interned<ArgsTy>>>,
 
     env: Option<&'a mut TypeEnv>,
 }

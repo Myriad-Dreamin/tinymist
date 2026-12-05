@@ -136,6 +136,7 @@ pub fn default_analysis() -> Arc<Analysis> {
         tokens_caches: Arc::default(),
         workers: Default::default(),
         caches: Default::default(),
+        typing_from_template_documents: config.typing_from_template_documents,
         analysis_rev_cache: Arc::default(),
         stats: Arc::default(),
     })

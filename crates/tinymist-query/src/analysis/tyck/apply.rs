@@ -223,7 +223,7 @@ impl ApplyChecker for ApplyTypeChecker<'_, '_> {
                     && let Some(fn_decl) =
                         TypeChecker::extract_callee_func_decl(&call_raw_for_with.ty)
                 {
-                    let entry = self.base.outgoing_calls.entry(fn_decl).or_default();
+                    let entry = self.base.outgoing_calls.entry(CalleeKey::from_decl(&fn_decl)).or_default();
                     if entry.len() < super::scope::MAX_OUTGOING_CALLS_PER_CALLEE {
                         entry.push(args.clone());
                     }

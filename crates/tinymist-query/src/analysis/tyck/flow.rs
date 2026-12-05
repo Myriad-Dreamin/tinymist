@@ -192,14 +192,25 @@ impl TypeChecker<'_> {
     }
 
     fn extract_singleton_expr(expr: &Expr) -> Option<Ty> {
-        match expr {
-            Expr::Type(Ty::Builtin(BuiltinTy::None)) => Some(Ty::Builtin(BuiltinTy::None)),
-            Expr::Type(Ty::Builtin(BuiltinTy::Auto)) => Some(Ty::Builtin(BuiltinTy::Auto)),
-            Expr::Type(Ty::Value(ins)) => match ins.val {
+        let resolve = |ty: &Ty| match ty {
+            Ty::Builtin(BuiltinTy::None) => Some(Ty::Builtin(BuiltinTy::None)),
+            Ty::Builtin(BuiltinTy::Auto) => Some(Ty::Builtin(BuiltinTy::Auto)),
+            Ty::Value(ins) => match ins.val {
                 Value::None => Some(Ty::Builtin(BuiltinTy::None)),
                 Value::Auto => Some(Ty::Builtin(BuiltinTy::Auto)),
                 _ => None,
             },
+            _ => None,
+        };
+        match expr {
+            Expr::Type(ty) => resolve(ty),
+            Expr::Ref(r) => r.term.as_ref().and_then(resolve).or_else(|| {
+                match r.decl.name().as_ref() {
+                    "none" => Some(Ty::Builtin(BuiltinTy::None)),
+                    "auto" => Some(Ty::Builtin(BuiltinTy::Auto)),
+                    _ => None,
+                }
+            }),
             _ => None,
         }
     }

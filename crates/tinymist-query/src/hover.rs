@@ -252,6 +252,25 @@ impl HoverWorker<'_> {
                     }
 
                     self.def.push(format!("```typc\n{type_doc};\n```"));
+
+                    // Surface Layer 2 observed concrete witness reference values
+                    // for open (`any`) parameters without mutating intrinsic signatures.
+                    let is_open_var = sym_docs.is_none()
+                        || matches!(
+                            &sym_docs,
+                            Some(DefDocs::Variable(d))
+                                if d.return_ty
+                                    .as_ref()
+                                    .is_none_or(|t| t.0 == "any" && t.1 == "any")
+                        );
+                    if is_open_var
+                        && let Some(observed) = self.ctx.observed_witness_for_decl(&def.decl)
+                        && let Some(desc) = observed.describe()
+                        && desc != "any"
+                    {
+                        self.docs
+                            .push(format!("Observed reference type: `{desc}`"));
+                    }
                 }
 
                 if let Some(doc) = sym_docs {

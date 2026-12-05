@@ -85,11 +85,17 @@ fn enrich_def_docs_parallel(
     docs_cache: SharedQueryCache<Definition, Option<DefDocs>>,
     mut head: DefInfo,
 ) -> DefInfo {
-    head.children = head
-        .children
-        .into_par_iter()
-        .map(|child| enrich_def_docs_parallel(shared.clone(), docs_cache.clone(), child))
-        .collect();
+    head.children = if rayon::current_thread_index().is_none() {
+        head.children
+            .into_par_iter()
+            .map(|child| enrich_def_docs_parallel(shared.clone(), docs_cache.clone(), child))
+            .collect()
+    } else {
+        head.children
+            .into_iter()
+            .map(|child| enrich_def_docs_parallel(shared.clone(), docs_cache.clone(), child))
+            .collect()
+    };
 
     let def_docs = head
         .decl

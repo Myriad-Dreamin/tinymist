@@ -13,7 +13,7 @@ use tinymist_analysis::syntax::{
     Decl, DeclExpr, Expr, ExprInfo, FileScopeItem, ScopeBody, ScopeId, ScopeIndex,
 };
 use tinymist_analysis::ty::{
-    ArgsTy, BuiltinTy, PolyScheme, ScopeDep, ScopeOracle, ScopeTypeInfo, ScopeTypeResult, Ty,
+    BuiltinTy, PolyScheme, ScopeDep, ScopeOracle, ScopeTypeInfo, ScopeTypeResult, Ty,
     TypeInfo, TypeVar, TypeVarBounds, fingerprint_ty,
 };
 use typst::syntax::ast::BinOp;
@@ -166,7 +166,6 @@ pub(crate) fn check_func_scope(
             .scope_index
             .scope_fingerprint(checker.ei.fid, &scope_id, &checker.ei.docstrings);
 
-    let outgoing_calls = simplify_outgoing_calls(&checker.info, checker.outgoing_calls);
     let (local_vars, external_vars) =
         partition_scope_vars(checker.info.vars, &checker.readonly_vars);
     let deps = finalize_deps(checker.recorded_deps);
@@ -179,7 +178,8 @@ pub(crate) fn check_func_scope(
         external_vars,
         var_docs: checker.info.var_docs,
         mapping: flatten_mapping(checker.info.mapping),
-        outgoing_calls,
+        outgoing_calls: checker.outgoing_calls,
+        simplified_outgoing_calls: Arc::new(Mutex::default()),
         result: ScopeTypeResult::Func {
             sig,
             lazy_scheme: Arc::new(OnceLock::new()),
@@ -307,7 +307,6 @@ pub(crate) fn check_file_scope(
         }
     }
 
-    let outgoing_calls = simplify_outgoing_calls(&checker.info, checker.outgoing_calls);
     let (local_vars, external_vars) =
         partition_scope_vars(checker.info.vars, &checker.readonly_vars);
     let deps = finalize_deps(checker.recorded_deps);
@@ -320,7 +319,8 @@ pub(crate) fn check_file_scope(
         external_vars,
         var_docs: checker.info.var_docs,
         mapping: flatten_mapping(checker.info.mapping),
-        outgoing_calls,
+        outgoing_calls: checker.outgoing_calls,
+        simplified_outgoing_calls: Arc::new(Mutex::default()),
         result: ScopeTypeResult::File {
             export_types: Arc::new(Mutex::new(seq_exports.iter().cloned().collect())),
             seq_exports,
@@ -972,7 +972,7 @@ impl GlobalScopeDriver {
             .collect();
 
         let mut func_scopes = FxHashMap::default();
-        if func_ids.len() >= 4 {
+        if func_ids.len() >= 4 && rayon::current_thread_index().is_none() {
             let ctx = self.ctx.clone();
             let ei_clone = ei.clone();
             let checked: Vec<(ScopeId, Arc<ScopeTypeInfo>)> = func_ids
@@ -1208,31 +1208,6 @@ fn collect_assigned_local_decls(
     }
 }
 
-fn simplify_outgoing_calls(
-    info: &TypeInfo,
-    raw_calls: FxHashMap<DeclExpr, Vec<Interned<ArgsTy>>>,
-) -> FxHashMap<DeclExpr, Vec<Interned<ArgsTy>>> {
-    raw_calls
-        .into_iter()
-        .map(|(callee, calls)| {
-            let simplified = calls
-                .into_iter()
-                .map(|args| {
-                    let mut next = args.as_ref().clone();
-                    next.inputs = args
-                        .inputs
-                        .iter()
-                        .map(|arg| info.simplify(arg.clone(), false))
-                        .collect::<Vec<_>>()
-                        .into();
-                    Interned::new(next)
-                })
-                .collect();
-            (callee, simplified)
-        })
-        .collect()
-}
-
 fn flatten_mapping(
     mapping: FxHashMap<typst::syntax::Span, FxHashSet<Ty>>,
 ) -> Box<[(typst::syntax::Span, Ty)]> {
@@ -1266,240 +1241,6 @@ fn partition_scope_vars(
 
 fn finalize_deps(recorded: FxHashMap<ScopeDep, u128>) -> Vec<(ScopeDep, u128)> {
     recorded.into_iter().collect()
-}
-
-/// Maximum same-file caller scopes inspected for a read-only LSP callsite
-/// argument overlay.
-const MAX_OVERLAY_CALLERS: usize = 8;
-
-enum ParamSlot {
-    Pos(usize),
-    Named(Interned<str>),
-}
-
-/// Read-only LSP overlay for unannotated `FuncScope` parameters (such as
-/// `#let draw-box(ctx) = { ctx. }` called via `get-ctx(ctx => draw-box(ctx))`).
-///
-/// Reads ONLY already-simplified `outgoing_calls` from same-file caller scopes
-/// whose `ScopeBody::callees` contains the target function. Never mutates the
-/// target `FuncScope`'s cached `ScopeTypeInfo`, `local_vars`, or `PolyScheme`.
-pub(crate) fn apply_callsite_arg_overlay(
-    ctx: &Arc<SharedContext>,
-    ei: &ExprInfo,
-    scope_id: &ScopeId,
-    ty_chk: &TypeInfo,
-    raw_ty: &Ty,
-    simplified: Ty,
-) -> Ty {
-    if !needs_callsite_overlay(&simplified) {
-        return simplified;
-    }
-    let ScopeId::Func(_) = scope_id else {
-        return simplified;
-    };
-    let Some(scope_body) = ei.scope_index.scopes.get(scope_id) else {
-        return simplified;
-    };
-    let (Some(func_decl), Some(func_expr)) = (&scope_body.decl, &scope_body.func) else {
-        return simplified;
-    };
-
-    // Map each simple parameter of this FuncScope to its positional/named slot.
-    let mut param_slots: FxHashMap<DeclExpr, ParamSlot> = FxHashMap::default();
-    for (idx, pat) in func_expr.params.pos.iter().enumerate() {
-        if let tinymist_analysis::syntax::Pattern::Simple(d) = pat.as_ref() {
-            param_slots.insert(d.clone(), ParamSlot::Pos(idx));
-        }
-    }
-    for (d, _) in &func_expr.params.named {
-        param_slots.insert(d.clone(), ParamSlot::Named(d.name().clone()));
-    }
-    if param_slots.is_empty() {
-        return simplified;
-    }
-
-    // Discover which unannotated parameters of this FuncScope flow into `raw_ty`.
-    let mut referenced_params: FxHashSet<DeclExpr> = FxHashSet::default();
-    collect_referenced_params(raw_ty, ty_chk, &param_slots, &mut referenced_params, 0);
-    if referenced_params.is_empty() {
-        return simplified;
-    }
-
-    // Collect read-only outgoing_calls from same-file caller scopes whose
-    // precomputed `callees` list references `func_decl`.
-    let mut caller_args: Vec<Interned<ArgsTy>> = Vec::new();
-    let mut callers_checked = 0usize;
-    for caller_body in ei.scope_index.scopes.values() {
-        if callers_checked >= MAX_OVERLAY_CALLERS {
-            break;
-        }
-        if &caller_body.scope_id == scope_id {
-            continue;
-        }
-        if !caller_body.callees.contains(func_decl) {
-            continue;
-        }
-        callers_checked += 1;
-        if let Some(caller_info) = scope_type_check(ctx.clone(), &caller_body.scope_id, false)
-            && let Some(calls) = caller_info.outgoing_calls.get(func_decl)
-        {
-            caller_args.extend(calls.iter().cloned());
-        }
-    }
-    if caller_args.is_empty() {
-        return simplified;
-    }
-
-    // Build param -> joined callsite argument type map.
-    let mut replacements: FxHashMap<DeclExpr, Ty> = FxHashMap::default();
-    for param_decl in referenced_params {
-        let Some(slot) = param_slots.get(&param_decl) else {
-            continue;
-        };
-        let mut arg_tys = Vec::new();
-        for args in &caller_args {
-            let arg_ty = match slot {
-                ParamSlot::Pos(idx) => args.pos(*idx),
-                ParamSlot::Named(name) => args.named(name),
-            };
-            if let Some(ty) = arg_ty
-                && !matches!(
-                    ty,
-                    Ty::Any | Ty::Builtin(BuiltinTy::Undef | BuiltinTy::Never)
-                )
-            {
-                arg_tys.push(ty.clone());
-            }
-        }
-        if !arg_tys.is_empty() {
-            replacements.insert(param_decl, Ty::from_types(arg_tys.into_iter()));
-        }
-    }
-    if replacements.is_empty() {
-        return simplified;
-    }
-
-    // Substitute overlay types into `raw_ty` (resolving local aliases like
-    // `let c = ctx` and field selections like `ctx.marks`) and simplify read-only.
-    let patched = substitute_overlay_ty(raw_ty, ty_chk, &replacements, 0);
-    let overlay_simplified = ty_chk.simplify(patched, false);
-    if matches!(overlay_simplified, Ty::Any) {
-        simplified
-    } else if matches!(simplified, Ty::Any) || is_unresolved_select(&simplified) {
-        overlay_simplified
-    } else {
-        Ty::from_types([simplified, overlay_simplified].into_iter())
-    }
-}
-
-fn needs_callsite_overlay(ty: &Ty) -> bool {
-    matches!(ty, Ty::Any) || is_unresolved_select(ty)
-}
-
-fn is_unresolved_select(ty: &Ty) -> bool {
-    match ty {
-        Ty::Select(_) => true,
-        Ty::Union(items) => items.iter().all(|t| matches!(t, Ty::Any | Ty::Select(_))),
-        _ => false,
-    }
-}
-
-fn has_concrete_lower_bound(ty_chk: &TypeInfo, decl: &DeclExpr) -> bool {
-    let Some(bounds) = ty_chk.vars.get(decl) else {
-        return false;
-    };
-    let b = bounds.bounds.bounds().read();
-    b.lbs.iter().any(|lb| {
-        !matches!(
-            lb,
-            Ty::Any | Ty::Var(_) | Ty::Builtin(BuiltinTy::Undef | BuiltinTy::Never)
-        )
-    })
-}
-
-fn collect_referenced_params(
-    ty: &Ty,
-    ty_chk: &TypeInfo,
-    param_slots: &FxHashMap<DeclExpr, ParamSlot>,
-    out: &mut FxHashSet<DeclExpr>,
-    depth: usize,
-) {
-    if depth >= 6 {
-        return;
-    }
-    match ty {
-        Ty::Var(v) => {
-            if param_slots.contains_key(&v.def) {
-                if !has_concrete_lower_bound(ty_chk, &v.def) {
-                    out.insert(v.def.clone());
-                }
-            } else if let Some(bounds) = ty_chk.vars.get(&v.def) {
-                let lbs: Vec<Ty> = bounds.bounds.bounds().read().lbs.iter().cloned().collect();
-                for lb in lbs {
-                    collect_referenced_params(&lb, ty_chk, param_slots, out, depth + 1);
-                }
-            }
-        }
-        Ty::Select(sel) => {
-            collect_referenced_params(&sel.ty, ty_chk, param_slots, out, depth + 1);
-        }
-        Ty::Union(items) | Ty::Inter(items) => {
-            for item in items.iter() {
-                collect_referenced_params(item, ty_chk, param_slots, out, depth + 1);
-            }
-        }
-        Ty::Let(b) => {
-            for lb in &b.lbs {
-                collect_referenced_params(lb, ty_chk, param_slots, out, depth + 1);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn substitute_overlay_ty(
-    ty: &Ty,
-    ty_chk: &TypeInfo,
-    replacements: &FxHashMap<DeclExpr, Ty>,
-    depth: usize,
-) -> Ty {
-    if depth >= 6 {
-        return ty.clone();
-    }
-    match ty {
-        Ty::Var(v) => {
-            if let Some(rep) = replacements.get(&v.def) {
-                return rep.clone();
-            }
-            if let Some(bounds) = ty_chk.vars.get(&v.def) {
-                let lbs: Vec<Ty> = bounds.bounds.bounds().read().lbs.iter().cloned().collect();
-                let mut mapped = Vec::new();
-                for lb in lbs {
-                    let sub = substitute_overlay_ty(&lb, ty_chk, replacements, depth + 1);
-                    if sub != lb {
-                        mapped.push(sub);
-                    }
-                }
-                if !mapped.is_empty() {
-                    return Ty::from_types(mapped.into_iter());
-                }
-            }
-            ty.clone()
-        }
-        Ty::Select(sel) => {
-            let base = substitute_overlay_ty(&sel.ty, ty_chk, replacements, depth + 1);
-            Ty::Select(tinymist_analysis::ty::SelectTy::new(
-                base.into(),
-                sel.select.clone(),
-            ))
-        }
-        Ty::Union(items) => Ty::from_types(
-            items
-                .iter()
-                .map(|t| substitute_overlay_ty(t, ty_chk, replacements, depth + 1)),
-        ),
-        _ => ty.clone(),
-    }
 }
 
 #[cfg(test)]

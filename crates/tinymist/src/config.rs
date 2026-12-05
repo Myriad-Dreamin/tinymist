@@ -113,6 +113,9 @@ pub struct Config {
     pub development: bool,
     /// Whether to run the server in syntax-only mode.
     pub syntax_only: bool,
+    /// Whether Layer 2 concrete witness inference may read package `[template]`
+    /// documents as read-only concrete call sources (default `false`).
+    pub typing_from_template_documents: bool,
 
     /// The preferred color theme for rendering.
     pub color_theme: Option<String>,
@@ -488,6 +491,12 @@ impl Config {
                 false
             }
         };
+        if let Some(v) = update
+            .get("typingFromTemplateDocuments")
+            .and_then(|v| v.as_bool())
+        {
+            self.typing_from_template_documents = v;
+        }
 
         // periscope_args
         self.periscope_args = match update.get("hoverPeriscope") {

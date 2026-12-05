@@ -35,8 +35,9 @@ use typst_shim::eval::{Eval, eval_compat};
 use typst_shim::syntax::VirtualPathExt;
 
 use super::{
-    AnalysisComponent, CachedScopeType, ComponentCoordinator, DependencyAdmission, ExprStage,
-    LspQuerySnapshot, apply_callsite_arg_overlay, scope_type_check_cached,
+    AnalysisComponent, CachedScopeType, CalleeWitnessCache, ComponentCoordinator,
+    DependencyAdmission, ExprStage, LspQuerySnapshot, ReverseCallIndex,
+    apply_concrete_witness_overlay, observed_witness_for_param, scope_type_check_cached,
     type_check_file_incremental,
 };
 use crate::adt::revision::{RevisionLock, RevisionManager, RevisionManagerLike, RevisionSlot};
@@ -99,6 +100,9 @@ pub struct Analysis {
     pub tokens_caches: Arc<Mutex<SemanticTokenCache>>,
     /// The global caches for analysis.
     pub caches: AnalysisGlobalCaches,
+    /// Whether Layer 2 may read package `[template]` documents as read-only
+    /// concrete call sources (default `false`).
+    pub typing_from_template_documents: bool,
     /// The revision-managed cache for analysis.
     pub analysis_rev_cache: Arc<Mutex<AnalysisRevCache>>,
     /// The statistics about the analyzers.
@@ -178,6 +182,8 @@ impl Analysis {
         self.caches.docstrings.clear();
         self.caches.def_signatures.clear();
         self.caches.static_signatures.clear();
+        self.caches.reverse_calls.lock().clear();
+        self.caches.callee_witnesses.clear();
         self.caches.terms.clear();
         *self.local_packages.lock() = OnceLock::default();
         self.tokens_caches.lock().clear();
@@ -555,9 +561,13 @@ impl LocalContext {
 }
 
 /// A concurrent per-request cache for expensive shared computations.
+///
+/// Uses lock-free `FxDashMap<K, V>` instead of blocking `OnceLock` so nested
+/// Rayon work-stealing inside `init` can never self-deadlock on a stolen task
+/// requesting the same key on the same worker thread.
 #[derive(Clone)]
 pub struct SharedQueryCache<K, V> {
-    slots: Arc<FxDashMap<K, Arc<OnceLock<V>>>>,
+    slots: Arc<FxDashMap<K, V>>,
 }
 
 impl<K, V> Default for SharedQueryCache<K, V>
@@ -576,14 +586,13 @@ where
     K: Eq + Hash,
     V: Clone,
 {
-    /// Gets a cached value for `key`, initializing it once if absent.
+    /// Gets a cached value for `key`, computing and caching it if absent.
     pub fn get_or_init(&self, key: K, init: impl FnOnce() -> V) -> V {
-        let slot = self
-            .slots
-            .entry(key)
-            .or_insert_with(|| Arc::new(OnceLock::new()))
-            .clone();
-        slot.get_or_init(init).clone()
+        if let Some(existing) = self.slots.get(&key) {
+            return existing.clone();
+        }
+        let value = init();
+        self.slots.entry(key).or_insert(value).clone()
     }
 }
 
@@ -1105,6 +1114,11 @@ impl SharedContext {
         scope_id: ScopeId,
         entry: CachedScopeType,
     ) -> CachedScopeType {
+        self.analysis
+            .caches
+            .reverse_calls
+            .lock()
+            .update_scope(&scope_id, entry.info.outgoing_calls.keys().cloned());
         self.slot.scope_types.replace(scope_id, entry)
     }
 
@@ -1380,14 +1394,26 @@ impl SharedContext {
             post_type_check(self.clone(), &ty_chk, node.clone()).or_else(|| span_ty.clone())?;
         let simplified = ty_chk.simplify(raw_ty.clone(), false);
         let overlay_source = span_ty.as_ref().unwrap_or(&raw_ty);
-        Some(apply_callsite_arg_overlay(
+        Some(apply_concrete_witness_overlay(
             self,
             &ei,
             &scope_id,
             &ty_chk,
+            &node,
             overlay_source,
             simplified,
         ))
+    }
+
+    /// Returns the Layer 2 observed concrete witness for a function parameter
+    /// declaration (strictly read-only, never mutating Layer 1 signatures).
+    pub(crate) fn observed_witness_for_decl(
+        self: &Arc<Self>,
+        decl: &tinymist_analysis::syntax::DeclExpr,
+    ) -> Option<Ty> {
+        let fid = decl.file_id()?;
+        let source = self.source_by_id(fid).ok()?;
+        observed_witness_for_param(self, &source, decl)
     }
 
     pub(crate) fn sig_of_def(self: &Arc<Self>, def: Definition) -> Option<Signature> {
@@ -1519,6 +1545,14 @@ impl SharedContext {
                 .signatures
                 .entry(hash128(&rt), self.lifetime),
         };
+        if let Some(cached) = res.get() {
+            return cached.clone();
+        }
+        if rayon::current_thread_index().is_some() {
+            let val = compute(self);
+            let _ = res.set(val.clone());
+            return val;
+        }
         res.get_or_init(|| compute(self)).clone()
     }
 
@@ -1533,6 +1567,15 @@ impl SharedContext {
             .caches
             .docstrings
             .entry(hash128(&(fid, &docs, kind)), self.lifetime);
+        if let Some(cached) = res.get() {
+            return cached.clone();
+        }
+        if rayon::current_thread_index().is_some() {
+            let val =
+                crate::syntax::docs::do_compute_docstring(self, fid, docs, kind).map(Arc::new);
+            let _ = res.set(val.clone());
+            return val;
+        }
         res.get_or_init(|| {
             crate::syntax::docs::do_compute_docstring(self, fid, docs, kind).map(Arc::new)
         })
@@ -1581,13 +1624,18 @@ impl SharedContext {
         I: IntoIterator<Item = TypstFileId>,
     {
         let files: Vec<_> = files.into_iter().collect();
-        files.par_iter().for_each(|fid| {
+        let load = |fid: &TypstFileId| {
             crate::log_debug_ct!("preload expr_stage {fid:?}");
             let Some(source) = self.source_by_id(*fid).ok() else {
                 return;
             };
             self.expr_stage(&source);
-        });
+        };
+        if rayon::current_thread_index().is_none() {
+            files.par_iter().for_each(load);
+        } else {
+            files.iter().for_each(load);
+        }
     }
 
     pub(crate) fn preload_package(self: Arc<Self>, entry_point: TypstFileId) {
@@ -1847,6 +1895,10 @@ pub struct AnalysisGlobalCaches {
     signatures: CacheMap<DeferredCompute<Option<Signature>>>,
     docstrings: CacheMap<DeferredCompute<Option<Arc<DocString>>>>,
     terms: CacheMap<(Value, Ty)>,
+    /// Incrementally delta-updated reverse call index (`callee -> caller scopes`).
+    pub(crate) reverse_calls: Arc<Mutex<ReverseCallIndex>>,
+    /// Cached Layer 2 concrete parameter witnesses keyed by callee `ScopeId`.
+    pub(crate) callee_witnesses: Arc<CalleeWitnessCache>,
 }
 
 /// A local (lsp request spanned) cache for all level of analysis results of a
@@ -1982,9 +2034,38 @@ impl InFlightScopeSlot {
     }
 
     fn wait(&self) -> Option<Arc<ScopeTypeInfo>> {
+        // If we are on a Rayon worker thread, yield to Rayon's work-stealer
+        // first so any nested `par_iter` latch owned by the scope's computing
+        // thread can make progress instead of deadlocking on an OS condvar.
+        if rayon::current_thread_index().is_some() {
+            for _ in 0..32 {
+                {
+                    let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(res) = guard.as_ref() {
+                        return res.clone();
+                    }
+                }
+                if matches!(rayon::yield_now(), Some(rayon::Yield::Idle) | None) {
+                    break;
+                }
+            }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while guard.is_none() {
-            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                // Break any hidden cross-runtime (e.g. Rayon latch <-> Condvar)
+                // wait cycle cleanly by falling back to local computation.
+                return None;
+            };
+            let (next_guard, timeout) = self
+                .cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+            if timeout.timed_out() && guard.is_none() {
+                return None;
+            }
         }
         guard.clone().flatten()
     }

@@ -685,7 +685,7 @@ impl TypeChecker<'_> {
                     let entry = worker
                         .base
                         .outgoing_calls
-                        .entry(fn_decl.clone())
+                        .entry(CalleeKey::from_decl(&fn_decl))
                         .or_default();
                     if entry.len() < super::scope::MAX_OUTGOING_CALLS_PER_CALLEE {
                         entry.push(args.clone());
@@ -719,7 +719,7 @@ impl TypeChecker<'_> {
                 if worker.base.scope_oracle.is_some()
                     && let Some(fn_decl) = Self::extract_callee_func_decl(&callee)
                 {
-                    let entry = worker.base.outgoing_calls.entry(fn_decl).or_default();
+                    let entry = worker.base.outgoing_calls.entry(CalleeKey::from_decl(&fn_decl)).or_default();
                     if entry.len() < super::scope::MAX_OUTGOING_CALLS_PER_CALLEE {
                         entry.push(args.clone());
                     }
@@ -1162,7 +1162,7 @@ impl TypeChecker<'_> {
             && let Ty::With(with) = &transform
             && let Some(fn_decl) = Self::extract_callee_func_decl(&with.sig)
         {
-            let entry = self.outgoing_calls.entry(fn_decl).or_default();
+            let entry = self.outgoing_calls.entry(CalleeKey::from_decl(&fn_decl)).or_default();
             if entry.len() < super::scope::MAX_OUTGOING_CALLS_PER_CALLEE {
                 entry.push(with.with.clone());
             }

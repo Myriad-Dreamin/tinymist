@@ -95,6 +95,10 @@ pub struct ScopeBody {
     /// Direct callee declarations invoked inside this scope, deduplicated and
     /// sorted deterministically.
     pub callees: Vec<DeclExpr>,
+    /// Syntactically invoked callee symbol names (direct calls, module-qualified
+    /// calls `m.f(...)`, partial applications `f.with(...)`, and `#show: f`),
+    /// deduplicated and sorted deterministically for O(1) cross-file filtering.
+    pub called_names: Vec<Interned<str>>,
     /// Lazily computed position-independent structural fingerprint of this scope.
     body_fingerprint: OnceLock<u128>,
 }
@@ -179,6 +183,7 @@ impl ScopeIndex {
 
         let mut file_captures_set: FxHashSet<DeclExpr> = FxHashSet::default();
         let mut file_callees_set: FxHashSet<DeclExpr> = FxHashSet::default();
+        let mut file_called_names_set: FxHashSet<Interned<str>> = FxHashSet::default();
         let mut file_local_decls: FxHashSet<DeclExpr> = top_decl_ordinals.keys().cloned().collect();
         let mut captured_file_decls: FxHashSet<DeclExpr> = FxHashSet::default();
         let _ = docstrings;
@@ -202,7 +207,14 @@ impl ScopeIndex {
 
                     let mut captures_set = FxHashSet::default();
                     let mut callees_set = FxHashSet::default();
-                    collect_refs_in_func(func, &local_decls, &mut captures_set, &mut callees_set);
+                    let mut called_names_set = FxHashSet::default();
+                    collect_refs_in_func(
+                        func,
+                        &local_decls,
+                        &mut captures_set,
+                        &mut callees_set,
+                        &mut called_names_set,
+                    );
 
                     for c in &captures_set {
                         if decl_to_scope.get(c) == Some(&file_scope_id) {
@@ -214,6 +226,9 @@ impl ScopeIndex {
                     captures.sort();
                     let mut callees: Vec<DeclExpr> = callees_set.into_iter().collect();
                     callees.sort();
+                    let mut called_names: Vec<Interned<str>> =
+                        called_names_set.into_iter().collect();
+                    called_names.sort();
 
                     let range = func_byte_range(source, func);
                     if let Some(r) = range.clone() {
@@ -230,6 +245,7 @@ impl ScopeIndex {
                             range,
                             captures,
                             callees,
+                            called_names,
                             body_fingerprint: OnceLock::new(),
                         }),
                     );
@@ -258,6 +274,7 @@ impl ScopeIndex {
                         &file_local_decls,
                         &mut file_captures_set,
                         &mut file_callees_set,
+                        &mut file_called_names_set,
                     );
 
                     file_items.push(FileScopeItem::Stmt {
@@ -274,6 +291,9 @@ impl ScopeIndex {
         file_captures.sort();
         let mut file_callees: Vec<DeclExpr> = file_callees_set.into_iter().collect();
         file_callees.sort();
+        let mut file_called_names: Vec<Interned<str>> =
+            file_called_names_set.into_iter().collect();
+        file_called_names.sort();
 
         scopes.insert(
             file_scope_id.clone(),
@@ -285,6 +305,7 @@ impl ScopeIndex {
                 range: Some(0..source.text().len()),
                 captures: file_captures,
                 callees: file_callees,
+                called_names: file_called_names,
                 body_fingerprint: OnceLock::new(),
             }),
         );
@@ -570,33 +591,67 @@ fn collect_expr_local_decls(expr: &Expr, out: &mut FxHashSet<DeclExpr>) {
     }
 }
 
+fn record_callee_expr(
+    callee: &Expr,
+    callees: &mut FxHashSet<DeclExpr>,
+    called_names: &mut FxHashSet<Interned<str>>,
+) {
+    match callee {
+        Expr::Ref(r) => {
+            if let Some(Expr::Decl(target)) = &r.root {
+                callees.insert(target.clone());
+                let name = target.name();
+                if !name.is_empty() {
+                    called_names.insert(name.clone());
+                }
+            } else if r.decl.is_def() {
+                callees.insert(r.decl.clone());
+            }
+            let name = r.decl.name();
+            if !name.is_empty() {
+                called_names.insert(name.clone());
+            }
+        }
+        Expr::Select(sel) => {
+            let key_name = sel.key.name();
+            if key_name.as_ref() == "with" {
+                record_callee_expr(&sel.lhs, callees, called_names);
+            } else if !key_name.is_empty() {
+                called_names.insert(key_name.clone());
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_refs_in_func(
     func: &FuncExpr,
     local_decls: &FxHashSet<DeclExpr>,
     captures: &mut FxHashSet<DeclExpr>,
     callees: &mut FxHashSet<DeclExpr>,
+    called_names: &mut FxHashSet<Interned<str>>,
 ) {
     for p in &func.params.pos {
         if let Pattern::Expr(e) = p.as_ref() {
-            collect_refs_in_expr(e, local_decls, captures, callees);
+            collect_refs_in_expr(e, local_decls, captures, callees, called_names);
         }
     }
     for (_, p) in &func.params.named {
         if let Pattern::Expr(e) = p.as_ref() {
-            collect_refs_in_expr(e, local_decls, captures, callees);
+            collect_refs_in_expr(e, local_decls, captures, callees, called_names);
         }
     }
     if let Some((_, p)) = &func.params.spread_left
         && let Pattern::Expr(e) = p.as_ref()
     {
-        collect_refs_in_expr(e, local_decls, captures, callees);
+        collect_refs_in_expr(e, local_decls, captures, callees, called_names);
     }
     if let Some((_, p)) = &func.params.spread_right
         && let Pattern::Expr(e) = p.as_ref()
     {
-        collect_refs_in_expr(e, local_decls, captures, callees);
+        collect_refs_in_expr(e, local_decls, captures, callees, called_names);
     }
-    collect_refs_in_expr(&func.body, local_decls, captures, callees);
+    collect_refs_in_expr(&func.body, local_decls, captures, callees, called_names);
 }
 
 fn collect_refs_in_expr(
@@ -604,96 +659,92 @@ fn collect_refs_in_expr(
     local_decls: &FxHashSet<DeclExpr>,
     captures: &mut FxHashSet<DeclExpr>,
     callees: &mut FxHashSet<DeclExpr>,
+    called_names: &mut FxHashSet<Interned<str>>,
 ) {
     match expr {
         Expr::Block(items) => {
             for item in items.iter() {
-                collect_refs_in_expr(item, local_decls, captures, callees);
+                collect_refs_in_expr(item, local_decls, captures, callees, called_names);
             }
         }
         Expr::Array(a) | Expr::Dict(a) | Expr::Args(a) => {
             for arg in &a.args {
                 match arg {
                     ArgExpr::Pos(e) | ArgExpr::Spread(e) => {
-                        collect_refs_in_expr(e, local_decls, captures, callees);
+                        collect_refs_in_expr(e, local_decls, captures, callees, called_names);
                     }
                     ArgExpr::Named(pair) => {
-                        collect_refs_in_expr(&pair.1, local_decls, captures, callees);
+                        collect_refs_in_expr(&pair.1, local_decls, captures, callees, called_names);
                     }
                     ArgExpr::NamedRt(pair) => {
-                        collect_refs_in_expr(&pair.0, local_decls, captures, callees);
-                        collect_refs_in_expr(&pair.1, local_decls, captures, callees);
+                        collect_refs_in_expr(&pair.0, local_decls, captures, callees, called_names);
+                        collect_refs_in_expr(&pair.1, local_decls, captures, callees, called_names);
                     }
                 }
             }
         }
         Expr::Pattern(p) => {
             if let Pattern::Expr(e) = p.as_ref() {
-                collect_refs_in_expr(e, local_decls, captures, callees);
+                collect_refs_in_expr(e, local_decls, captures, callees, called_names);
             }
         }
         Expr::Element(el) => {
             for c in &el.content {
-                collect_refs_in_expr(c, local_decls, captures, callees);
+                collect_refs_in_expr(c, local_decls, captures, callees, called_names);
             }
         }
-        Expr::Unary(u) => collect_refs_in_expr(&u.lhs, local_decls, captures, callees),
+        Expr::Unary(u) => collect_refs_in_expr(&u.lhs, local_decls, captures, callees, called_names),
         Expr::Binary(b) => {
-            collect_refs_in_expr(&b.operands.0, local_decls, captures, callees);
-            collect_refs_in_expr(&b.operands.1, local_decls, captures, callees);
+            collect_refs_in_expr(&b.operands.0, local_decls, captures, callees, called_names);
+            collect_refs_in_expr(&b.operands.1, local_decls, captures, callees, called_names);
         }
         Expr::Apply(a) => {
-            if let Expr::Ref(r) = &a.callee {
-                if let Some(Expr::Decl(target)) = &r.root {
-                    callees.insert(target.clone());
-                } else if r.decl.is_def() {
-                    callees.insert(r.decl.clone());
-                }
-            }
-            collect_refs_in_expr(&a.callee, local_decls, captures, callees);
-            collect_refs_in_expr(&a.args, local_decls, captures, callees);
+            record_callee_expr(&a.callee, callees, called_names);
+            collect_refs_in_expr(&a.callee, local_decls, captures, callees, called_names);
+            collect_refs_in_expr(&a.args, local_decls, captures, callees, called_names);
         }
-        Expr::Func(f) => collect_refs_in_func(f, local_decls, captures, callees),
+        Expr::Func(f) => collect_refs_in_func(f, local_decls, captures, callees, called_names),
         Expr::Let(l) => {
             if let Some(b) = &l.body {
-                collect_refs_in_expr(b, local_decls, captures, callees);
+                collect_refs_in_expr(b, local_decls, captures, callees, called_names);
             }
         }
         Expr::Show(s) => {
             if let Some(sel) = &s.selector {
-                collect_refs_in_expr(sel, local_decls, captures, callees);
+                collect_refs_in_expr(sel, local_decls, captures, callees, called_names);
             }
-            collect_refs_in_expr(&s.edit, local_decls, captures, callees);
+            record_callee_expr(&s.edit, callees, called_names);
+            collect_refs_in_expr(&s.edit, local_decls, captures, callees, called_names);
         }
         Expr::Set(s) => {
-            collect_refs_in_expr(&s.target, local_decls, captures, callees);
-            collect_refs_in_expr(&s.args, local_decls, captures, callees);
+            collect_refs_in_expr(&s.target, local_decls, captures, callees, called_names);
+            collect_refs_in_expr(&s.args, local_decls, captures, callees, called_names);
             if let Some(c) = &s.cond {
-                collect_refs_in_expr(c, local_decls, captures, callees);
+                collect_refs_in_expr(c, local_decls, captures, callees, called_names);
             }
         }
-        Expr::Ref(r) => collect_ref_expr(r, local_decls, captures, callees),
+        Expr::Ref(r) => collect_ref_expr(r, local_decls, captures, callees, called_names),
         Expr::ContentRef(c) => {
             if let Some(b) = &c.body {
-                collect_refs_in_expr(b, local_decls, captures, callees);
+                collect_refs_in_expr(b, local_decls, captures, callees, called_names);
             }
         }
-        Expr::Select(s) => collect_refs_in_expr(&s.lhs, local_decls, captures, callees),
-        Expr::Import(i) => collect_refs_in_expr(&i.source, local_decls, captures, callees),
-        Expr::Include(i) => collect_refs_in_expr(&i.source, local_decls, captures, callees),
-        Expr::Contextual(e) => collect_refs_in_expr(e, local_decls, captures, callees),
+        Expr::Select(s) => collect_refs_in_expr(&s.lhs, local_decls, captures, callees, called_names),
+        Expr::Import(i) => collect_refs_in_expr(&i.source, local_decls, captures, callees, called_names),
+        Expr::Include(i) => collect_refs_in_expr(&i.source, local_decls, captures, callees, called_names),
+        Expr::Contextual(e) => collect_refs_in_expr(e, local_decls, captures, callees, called_names),
         Expr::Conditional(i) => {
-            collect_refs_in_expr(&i.cond, local_decls, captures, callees);
-            collect_refs_in_expr(&i.then, local_decls, captures, callees);
-            collect_refs_in_expr(&i.else_, local_decls, captures, callees);
+            collect_refs_in_expr(&i.cond, local_decls, captures, callees, called_names);
+            collect_refs_in_expr(&i.then, local_decls, captures, callees, called_names);
+            collect_refs_in_expr(&i.else_, local_decls, captures, callees, called_names);
         }
         Expr::WhileLoop(w) => {
-            collect_refs_in_expr(&w.cond, local_decls, captures, callees);
-            collect_refs_in_expr(&w.body, local_decls, captures, callees);
+            collect_refs_in_expr(&w.cond, local_decls, captures, callees, called_names);
+            collect_refs_in_expr(&w.body, local_decls, captures, callees, called_names);
         }
         Expr::ForLoop(f) => {
-            collect_refs_in_expr(&f.iter, local_decls, captures, callees);
-            collect_refs_in_expr(&f.body, local_decls, captures, callees);
+            collect_refs_in_expr(&f.iter, local_decls, captures, callees, called_names);
+            collect_refs_in_expr(&f.body, local_decls, captures, callees, called_names);
         }
         Expr::Decl(d) => {
             if d.is_def() && !local_decls.contains(d) {
@@ -709,12 +760,13 @@ fn collect_ref_expr(
     local_decls: &FxHashSet<DeclExpr>,
     captures: &mut FxHashSet<DeclExpr>,
     callees: &mut FxHashSet<DeclExpr>,
+    called_names: &mut FxHashSet<Interned<str>>,
 ) {
     if r.decl.is_def() && !local_decls.contains(&r.decl) {
         captures.insert(r.decl.clone());
     }
     if let Some(root) = &r.root {
-        collect_refs_in_expr(root, local_decls, captures, callees);
+        collect_refs_in_expr(root, local_decls, captures, callees, called_names);
     }
 }
 
