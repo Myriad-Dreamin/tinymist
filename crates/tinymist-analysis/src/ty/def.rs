@@ -1540,6 +1540,8 @@ pub struct TypeInfo {
     pub revision: usize,
     /// The exported types.
     pub exports: FxHashMap<StrRef, Ty>,
+    /// Compact polymorphic type schemes for exported and local functions.
+    pub export_schemes: FxHashMap<DeclExpr, Arc<super::scheme::PolyScheme>>,
     /// The typing on definitions.
     pub vars: FxHashMap<DeclExpr, TypeVarBounds>,
     /// The checked documentation of definitions.

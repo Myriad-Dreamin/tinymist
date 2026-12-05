@@ -571,7 +571,57 @@ impl TypeChecker<'_> {
                 resultant: vec![],
                 matched_any: false,
             };
-            callee.call(&args, true, &mut worker);
+            let scheme_hit = worker
+                .base
+                .resolve_callee_scheme(&callee)
+                .filter(|(decl, _)| !worker.base.solver.active_instantiations.contains(decl));
+            if let Some((fn_decl, scheme)) = scheme_hit {
+                // Instantiate the compact PolyScheme for sound polymorphic call
+                // checking and cross-file higher-order callback propagation.
+                worker
+                    .base
+                    .solver
+                    .active_instantiations
+                    .push(fn_decl.clone());
+                let fresh_sig = worker
+                    .base
+                    .instantiate_scheme(&scheme, worker.base.solver.current_level);
+                let mut poly_worker = ApplyTypeChecker {
+                    base: worker.base,
+                    call_site: Span::detached(),
+                    call_raw_for_with: Some(callee.clone()),
+                    resultant: vec![],
+                    matched_any: false,
+                };
+                fresh_sig.call(&args, true, &mut poly_worker);
+                poly_worker.base.solver.active_instantiations.pop();
+                worker.matched_any = poly_worker.matched_any;
+                worker.resultant = poly_worker.resultant;
+
+                // Preserve call-site witnessing on the original callee AND same-file
+                // caller flow into local helper parameters (without polluting the
+                // already-frozen PolyScheme).
+                let is_same_file = fn_decl
+                    .file_id()
+                    .is_some_and(|fid| Self::same_file_id(fid, worker.base.ei.fid));
+                if is_same_file {
+                    let mut local_worker = ApplyTypeChecker {
+                        base: worker.base,
+                        call_site: apply.callee.span(),
+                        call_raw_for_with: Some(callee.clone()),
+                        resultant: vec![],
+                        matched_any: false,
+                    };
+                    callee.call(&args, true, &mut local_worker);
+                } else {
+                    worker
+                        .base
+                        .info
+                        .witness_at_least(apply.callee.span(), callee.clone());
+                }
+            } else {
+                callee.call(&args, true, &mut worker);
+            }
             let matched_any = worker.matched_any;
             let mut resultant = worker.resultant;
             // MLscript higher-order call rule: when calling an unconstrained
@@ -828,6 +878,10 @@ impl TypeChecker<'_> {
 
         self.constrain(&sig, &var);
         if matches!(func.decl.as_ref(), Decl::Func(..)) {
+            let scheme = PolyScheme::build(&self.info.vars, &sig);
+            self.info
+                .export_schemes
+                .insert(def_id.clone(), Arc::new(scheme));
             Ty::Builtin(BuiltinTy::None)
         } else {
             sig

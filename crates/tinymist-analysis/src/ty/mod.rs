@@ -11,6 +11,7 @@ pub mod hints;
 mod iface;
 mod mutate;
 mod prelude;
+pub mod scheme;
 mod select;
 mod sig;
 mod simplify;
@@ -25,6 +26,7 @@ pub use dnf::*;
 pub use hints::*;
 pub use iface::*;
 pub use mutate::*;
+pub use scheme::*;
 pub use select::*;
 pub use sig::*;
 

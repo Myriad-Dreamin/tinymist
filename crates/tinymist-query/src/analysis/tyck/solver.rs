@@ -1279,6 +1279,191 @@ impl TypeChecker<'_> {
             }
         }
     }
+    /// Resolves a cached [`PolyScheme`] for a call target (supporting both direct
+    /// variable references `f(...)` and module member selections `mod.f(...)`).
+    pub(crate) fn resolve_callee_scheme(&self, callee: &Ty) -> Option<(DeclExpr, Arc<PolyScheme>)> {
+        match callee {
+            Ty::Var(v) => self
+                .info
+                .export_schemes
+                .get(&v.def)
+                .map(|s| (v.def.clone(), s.clone())),
+            Ty::Union(items) => items
+                .iter()
+                .find_map(|item| self.resolve_callee_scheme(item)),
+            _ => None,
+        }
+    }
+
+    /// Instantiates a compact [`PolyScheme`] at `target_level` in `O(|scheme|)`,
+    /// allocating one fresh solver variable per surviving [`SchemeVar`].
+    pub(crate) fn instantiate_scheme(&mut self, scheme: &PolyScheme, target_level: u32) -> Ty {
+        if scheme.vars.is_empty() {
+            return scheme.body.clone();
+        }
+
+        let mut subst = FxHashMap::default();
+        let mut fresh_vars = Vec::with_capacity(scheme.vars.len());
+        for sv in &scheme.vars {
+            let fv = self.fresh_var(sv.name.clone(), target_level);
+            if sv.is_weak
+                && let Some(entry) = self.info.vars.get_mut(&fv.def)
+            {
+                entry.weaken();
+            }
+            if !sv.hints.is_empty()
+                && let Some(entry) = self.info.vars.get(&fv.def)
+            {
+                entry.bounds.bounds().write().hints.join_mut(&sv.hints);
+            }
+            subst.insert(sv.def.clone(), fv.clone());
+            fresh_vars.push((sv, fv));
+        }
+
+        for (sv, fv) in fresh_vars {
+            let fv_ty = Ty::Var(fv);
+            for lb in &sv.lbs {
+                let lb_sub = Self::subst_scheme_vars(lb, &subst);
+                self.constrain_ml(&lb_sub, &fv_ty);
+            }
+            for ub in &sv.ubs {
+                let ub_sub = Self::subst_scheme_vars(ub, &subst);
+                self.constrain_ml(&fv_ty, &ub_sub);
+            }
+        }
+
+        Self::subst_scheme_vars(&scheme.body, &subst)
+    }
+
+    fn subst_scheme_vars(ty: &Ty, subst: &FxHashMap<DeclExpr, Interned<TypeVar>>) -> Ty {
+        match ty {
+            Ty::Any | Ty::Boolean(_) | Ty::Builtin(_) | Ty::Value(_) => ty.clone(),
+            Ty::Var(v) => subst
+                .get(&v.def)
+                .map(|fv| Ty::Var(fv.clone()))
+                .unwrap_or_else(|| ty.clone()),
+            Ty::Func(sig) => {
+                let mut next = sig.as_ref().clone();
+                next.inputs = sig
+                    .inputs
+                    .iter()
+                    .map(|t| Self::subst_scheme_vars(t, subst))
+                    .collect::<Vec<_>>()
+                    .into();
+                next.body = sig.body.as_ref().map(|b| Self::subst_scheme_vars(b, subst));
+                Ty::Func(next.into())
+            }
+            Ty::With(with) => {
+                let nsig = Self::subst_scheme_vars(&with.sig, subst);
+                let mut next_with = with.with.as_ref().clone();
+                next_with.inputs = with
+                    .with
+                    .inputs
+                    .iter()
+                    .map(|t| Self::subst_scheme_vars(t, subst))
+                    .collect::<Vec<_>>()
+                    .into();
+                Ty::With(SigWithTy::new(nsig.into(), next_with.into()))
+            }
+            Ty::Args(sig) | Ty::Pattern(sig) => {
+                let mut next = sig.as_ref().clone();
+                next.inputs = sig
+                    .inputs
+                    .iter()
+                    .map(|t| Self::subst_scheme_vars(t, subst))
+                    .collect::<Vec<_>>()
+                    .into();
+                next.body = sig.body.as_ref().map(|b| Self::subst_scheme_vars(b, subst));
+                if matches!(ty, Ty::Args(_)) {
+                    Ty::Args(next.into())
+                } else {
+                    Ty::Pattern(next.into())
+                }
+            }
+            Ty::Dict(rec) => {
+                let mut nrec = rec.as_ref().clone();
+                nrec.types = rec
+                    .types
+                    .iter()
+                    .map(|t| Self::subst_scheme_vars(t, subst))
+                    .collect::<Vec<_>>()
+                    .into();
+                Ty::Dict(nrec.into())
+            }
+            Ty::WithRecord(ext) => {
+                let nbase = Self::subst_scheme_vars(&ext.base, subst);
+                let mut nrec = ext.fields.as_ref().clone();
+                nrec.types = ext
+                    .fields
+                    .types
+                    .iter()
+                    .map(|t| Self::subst_scheme_vars(t, subst))
+                    .collect::<Vec<_>>()
+                    .into();
+                Ty::WithRecord(RecordExtTy::new(nbase.into(), nrec.into()))
+            }
+            Ty::Array(elem) => Ty::Array(Self::subst_scheme_vars(elem, subst).into()),
+            Ty::Tuple(elems) => Ty::Tuple(
+                elems
+                    .iter()
+                    .map(|e| Self::subst_scheme_vars(e, subst))
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+            Ty::Union(items) => Ty::Union(
+                items
+                    .iter()
+                    .map(|t| Self::subst_scheme_vars(t, subst))
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+            Ty::Inter(items) => Ty::from_inter(
+                items
+                    .iter()
+                    .map(|t| Self::subst_scheme_vars(t, subst))
+                    .collect::<Vec<_>>(),
+            ),
+            Ty::Neg(inner) => Ty::Neg(Self::subst_scheme_vars(inner, subst).into()),
+            Ty::Param(p) => {
+                let mut np = p.as_ref().clone();
+                np.ty = Self::subst_scheme_vars(&p.ty, subst);
+                Ty::Param(np.into())
+            }
+            Ty::Select(sel) => Ty::Select(SelectTy::new(
+                Self::subst_scheme_vars(&sel.ty, subst).into(),
+                sel.select.clone(),
+            )),
+            Ty::Unary(u) => Ty::Unary(TypeUnary::new(u.op, Self::subst_scheme_vars(&u.lhs, subst))),
+            Ty::Binary(b) => {
+                let [l, r] = b.operands();
+                Ty::Binary(TypeBinary::new(
+                    b.op,
+                    Self::subst_scheme_vars(l, subst),
+                    Self::subst_scheme_vars(r, subst),
+                ))
+            }
+            Ty::If(if_ty) => Ty::If(IfTy::new(
+                Self::subst_scheme_vars(&if_ty.cond, subst).into(),
+                Self::subst_scheme_vars(&if_ty.then, subst).into(),
+                Self::subst_scheme_vars(&if_ty.else_, subst).into(),
+            )),
+            Ty::Let(bounds) => Ty::Let(
+                TypeBounds {
+                    lbs: bounds
+                        .lbs
+                        .iter()
+                        .map(|t| Self::subst_scheme_vars(t, subst))
+                        .collect(),
+                    ubs: bounds
+                        .ubs
+                        .iter()
+                        .map(|t| Self::subst_scheme_vars(t, subst))
+                        .collect(),
+                }
+                .into(),
+            ),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1395,6 +1580,91 @@ mod tests {
                 assert!(
                     !hints.is_empty(),
                     "expected copied.hints.pos to receive literal hint from mode"
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn cross_file_cetz_cps_chain_propagates_ctx() {
+        let source = r#"
+/// path: process.typ
+#let element(ctx, element-func, compute-bounds: true) = {
+  let element
+  (ctx, ..element,) = element-func(ctx)
+  (ctx: ctx, drawables: ())
+}
+
+#let many(ctx, body, compute-bounds: true) = {
+  let drawables = ()
+  for el in body {
+    let r = element(ctx, el, compute-bounds: compute-bounds)
+    ctx = r.ctx
+  }
+  (ctx: ctx, drawables: drawables)
+}
+
+-----
+/// path: canvas.typ
+#import "process.typ"
+
+/// - body (none, array): Elements to draw.
+#let canvas(length: 1cm, debug: false, body) = context {
+  let ctx = (
+    version: "0.5.2",
+    length: length,
+    debug: debug,
+    prev: (pt: (0.0, 0.0, 0.0)),
+    marks: (marks: (:), mnemonics: (:)),
+    shared-state: (:),
+  )
+  let (ctx, drawables) = process.many(ctx, body)
+  []
+}
+
+-----
+/// path: grouping.typ
+#import "process.typ"
+
+#let get-ctx(callback) = {
+  (ctx => {
+    let body = callback(ctx)
+    if body != none {
+      let (ctx, drawables) = process.many(ctx, body, compute-bounds: false)
+      return (ctx: ctx, drawables: drawables)
+    }
+    return (ctx: ctx)
+  },)
+}
+
+-----
+#import "canvas.typ": canvas
+#import "grouping.typ": get-ctx
+
+#canvas(get-ctx(user-ctx => {
+  user-ctx.version
+}))
+"#;
+
+        crate::tests::run_with_sources(source, |verse, path| {
+            crate::tests::run_with_ctx(verse, path, &|ctx, path| {
+                let src = ctx.source_by_path(&path).unwrap();
+                let info = ctx.type_check(&src);
+                let user_ctx = info
+                    .vars
+                    .values()
+                    .find(|v| v.name().as_ref() == "user-ctx")
+                    .expect("user-ctx param must exist");
+                let simplified = info.simplify(user_ctx.as_type(), false);
+                let desc = format!("{simplified:?}");
+                assert!(
+                    desc.contains("version")
+                        && desc.contains("length")
+                        && desc.contains("debug")
+                        && desc.contains("prev")
+                        && desc.contains("marks")
+                        && desc.contains("shared-state"),
+                    "expected cross-file user-ctx to receive all ctx fields, got: {desc}"
                 );
             });
         });
