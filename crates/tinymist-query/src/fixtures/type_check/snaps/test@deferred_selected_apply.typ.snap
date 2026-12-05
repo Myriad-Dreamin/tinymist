@@ -11,8 +11,8 @@ input_file: crates/tinymist-query/src/fixtures/type_check/deferred_selected_appl
 "known-ctx" = {"resolve-mapping": (@layer) => IfTy { cond: TypeBinary { operands: (@layer, None), op: Eq }, then: None, else_: @v"layer".mapping }}
 "" = (@layer) => IfTy { cond: TypeBinary { operands: (@layer, None), op: Eq }, then: None, else_: @v"layer".mapping }
 "layer" = ( ⪰ None | {"mapping": {"x": "x"}})
-"known-result" = IfTy { cond: TypeBinary { operands: ({"mapping": {"x": "x"}}, None), op: Eq }, then: None, else_: {"mapping": {"x": "x"}}.mapping }
-"direct-known" = () => IfTy { cond: TypeBinary { operands: ({"mapping": {"y": "y"}}, None), op: Eq }, then: None, else_: {"mapping": {"y": "y"}}.mapping }
+"known-result" = IfTy { cond: TypeBinary { operands: ({"mapping": {"x": "x"}}, None), op: Eq }, then: None, else_: {"x": "x"} }
+"direct-known" = () => IfTy { cond: TypeBinary { operands: ({"mapping": {"y": "y"}}, None), op: Eq }, then: None, else_: {"y": "y"} }
 "obj" = {"f": (@x) => IfTy { cond: TypeBinary { operands: (@x, None), op: Eq }, then: None, else_: @v"x".mapping }}
 "" = (@x) => IfTy { cond: TypeBinary { operands: (@x, None), op: Eq }, then: None, else_: @v"x".mapping }
 "x" = ( ⪰ None | {"mapping": {"y": "y"}})

@@ -4,9 +4,9 @@ expression: result
 input_file: crates/tinymist-query/src/fixtures/type_check/fn_named4.typ
 ---
 "dict" = {"x": 3}
-"foo" = (("c": @c) => @c).with(..("c": (3 | {"x": 3}.x)) => any)
-"c" = (3 | {"x": 3}.x)
-"x" = (3 | {"x": 3}.x)
+"foo" = (("c": @c) => @c).with(..("c": (3 | 3)) => any)
+"c" = (3 | 3)
+"x" = (3 | 3)
 =====
 5..9 -> @dict
 12..18 -> {"x": 3}

@@ -393,10 +393,14 @@ impl TypeSimplifier<'_, '_> {
                 Ty::Param(param.into())
             }
             Ty::Select(sel) => {
-                let mut sel = sel.as_ref().clone();
-                sel.ty = self.transform(&sel.ty, pol, signature_binders).into();
-
-                Ty::Select(sel.into())
+                let base = self.transform(&sel.ty, pol, signature_binders);
+                if let Some(resolved) = Self::resolve_select_field(&base, &sel.select) {
+                    resolved
+                } else {
+                    let mut sel = sel.as_ref().clone();
+                    sel.ty = base.into();
+                    Ty::Select(sel.into())
+                }
             }
 
             Ty::Value(ins_ty) => Ty::Value(ins_ty.clone()),
@@ -407,6 +411,41 @@ impl TypeSimplifier<'_, '_> {
 
         self.transform_cache.insert(cache_key, cano.clone());
         cano
+    }
+
+    fn resolve_select_field(base: &Ty, key: &StrRef) -> Option<Ty> {
+        match base {
+            Ty::Dict(rec) => rec.field_by_name(key).cloned(),
+            Ty::WithRecord(ext) => ext
+                .fields
+                .field_by_name(key)
+                .cloned()
+                .or_else(|| Self::resolve_select_field(&ext.base, key)),
+            Ty::Let(bounds) => {
+                let found: Vec<Ty> = bounds
+                    .lbs
+                    .iter()
+                    .filter_map(|lb| Self::resolve_select_field(lb, key))
+                    .collect();
+                if found.is_empty() {
+                    None
+                } else {
+                    Some(Ty::from_types(found.into_iter()))
+                }
+            }
+            Ty::Union(items) | Ty::Inter(items) => {
+                let found: Vec<Ty> = items
+                    .iter()
+                    .filter_map(|t| Self::resolve_select_field(t, key))
+                    .collect();
+                if found.is_empty() {
+                    None
+                } else {
+                    Some(Ty::from_types(found.into_iter()))
+                }
+            }
+            _ => None,
+        }
     }
 
     /// Transforms the given sequence of types.

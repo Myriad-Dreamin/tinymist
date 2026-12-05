@@ -10,7 +10,7 @@ input_file: crates/tinymist-query/src/fixtures/type_check/at_default.typ
 "d" = Any
 "static-default" = Any
 "static-existing" = Any
-"static-no-default" = {"value": 2}.value
+"static-no-default" = 2
 "tuple-default" = 2
 =====
 5..20 -> @dynamic-default
