@@ -269,9 +269,26 @@ pub(crate) fn check_file_scope(
                     let Some(vb) = checker.info.vars.get(&d) else {
                         continue;
                     };
+                    let single_lb = vb.bounds.bounds().read().lbs.size() == 1;
                     let var_ty = vb.as_type();
-                    let frozen_ty = checker.info.simplify(var_ty, true);
-                    let hash = fingerprint_ty(&frozen_ty);
+                    let aliased_func = if single_lb && !checker.overwritten_vars.contains(&d) {
+                        checker.resolve_callee_func_decl(&var_ty, 0)
+                    } else {
+                        None
+                    };
+                    let simplified_ty = checker.info.simplify(var_ty, true);
+                    let hash = fingerprint_ty(&simplified_ty);
+                    let frozen_ty = if let Some(target_func) = aliased_func {
+                        Ty::Var(
+                            TypeVar {
+                                name: target_func.name().clone(),
+                                def: target_func,
+                            }
+                            .into(),
+                        )
+                    } else {
+                        simplified_ty
+                    };
                     if let Some(oracle) = checker.scope_oracle.as_deref_mut() {
                         oracle.publish_prefix_binding(d.clone(), frozen_ty.clone(), hash, None);
                     }

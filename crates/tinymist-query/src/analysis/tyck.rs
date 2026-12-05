@@ -423,7 +423,15 @@ impl TypeChecker<'_> {
                     init.lbs.insert_mut(inst);
                 } else if let Some((ty, dep, hash)) = opt_binding {
                     self.recorded_deps.entry(dep).or_insert(hash);
-                    init.lbs.insert_mut(ty);
+                    if let Ty::Var(tv) = &ty
+                        && matches!(tv.def.as_ref(), Decl::Func(..))
+                        && tv.def != *decl
+                    {
+                        let resolved = self.get_var(&tv.def);
+                        init.lbs.insert_mut(Ty::Var(resolved));
+                    } else {
+                        init.lbs.insert_mut(ty);
+                    }
                 }
             }
 

@@ -214,8 +214,18 @@ impl CompletionPair<'_, '_, '_> {
                 }
             }
             Value::Dict(dict) if valid_field_access_syntax => {
-                for (name, value) in dict.iter() {
-                    self.value_completion(Some(name.clone().into()), value, false, None);
+                const MAX_RUNTIME_DICT_COMPLETION_KEYS: usize = 256;
+                if dict.len() <= MAX_RUNTIME_DICT_COMPLETION_KEYS {
+                    for (name, value) in dict.iter() {
+                        self.value_completion(Some(name.clone().into()), value, false, None);
+                    }
+                } else {
+                    let mut entries: Vec<_> = dict.iter().collect();
+                    entries.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+                    for (name, value) in entries.into_iter().take(MAX_RUNTIME_DICT_COMPLETION_KEYS)
+                    {
+                        self.value_completion(Some(name.clone().into()), value, false, None);
+                    }
                 }
             }
             Value::Func(func) if valid_field_access_syntax => {

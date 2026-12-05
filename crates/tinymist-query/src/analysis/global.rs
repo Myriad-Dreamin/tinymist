@@ -2318,22 +2318,14 @@ impl InFlightScopeSlot {
     }
 
     fn wait(&self) -> Option<Arc<ScopeTypeInfo>> {
-        // If we are on a Rayon worker thread, yield to Rayon's work-stealer
-        // first so any nested `par_iter` latch owned by the scope's computing
-        // thread can make progress instead of deadlocking on an OS condvar.
-        if rayon::current_thread_index().is_some() {
-            for _ in 0..32 {
-                {
-                    let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(res) = guard.as_ref() {
-                        return res.clone();
-                    }
-                }
-                if matches!(rayon::yield_now(), Some(rayon::Yield::Idle) | None) {
-                    break;
-                }
-            }
-        }
+        // Never call `rayon::yield_now()` here: stealing another `type_check` /
+        // `enrich_def_docs_parallel` job onto the same 2 MB Rayon worker stack
+        // causes unbounded recursive stack growth (stack overflow under low
+        // thread counts) and inflates per-file `typeMs` wall-time counters.
+        // All nested `par_iter` sites inside analysis are guarded by
+        // `rayon::current_thread_index().is_none()`, so the owning thread makes
+        // progress without needing work-stealing here, and cross-thread cycles
+        // are already rejected in `InFlightScopeCoordinator::acquire`.
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while guard.is_none() {

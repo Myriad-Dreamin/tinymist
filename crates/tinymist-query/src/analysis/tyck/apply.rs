@@ -221,7 +221,8 @@ impl ApplyChecker for ApplyTypeChecker<'_, '_> {
             if let Some(Ty::Select(call_raw_for_with)) = self.call_raw_for_with.take() {
                 if self.base.scope_oracle.is_some()
                     && let Some(fn_decl) =
-                        TypeChecker::extract_callee_func_decl(&call_raw_for_with.ty)
+                        self.base.resolve_callee_func_decl(&call_raw_for_with.ty, 0)
+                    && self.base.is_foreign_decl(&fn_decl)
                 {
                     let entry = self.base.outgoing_calls.entry(CalleeKey::from_decl(&fn_decl)).or_default();
                     if entry.len() < super::scope::MAX_OUTGOING_CALLS_PER_CALLEE {

@@ -681,11 +681,21 @@ impl TypeChecker<'_> {
 
                 // In per-scope read-only mode, record outgoing call arguments
                 // for read-only LSP overlays and NEVER mutate foreign callees.
-                if worker.base.scope_oracle.is_some() && worker.base.is_foreign_decl(&fn_decl) {
+                let foreign_target = if worker.base.scope_oracle.is_some() {
+                    let target_decl = if matches!(fn_decl.as_ref(), Decl::Func(..)) {
+                        Some(fn_decl.clone())
+                    } else {
+                        worker.base.resolve_callee_func_decl(&callee, 0)
+                    };
+                    target_decl.filter(|d| worker.base.is_foreign_decl(d))
+                } else {
+                    None
+                };
+                if let Some(target_decl) = foreign_target {
                     let entry = worker
                         .base
                         .outgoing_calls
-                        .entry(CalleeKey::from_decl(&fn_decl))
+                        .entry(CalleeKey::from_decl(&target_decl))
                         .or_default();
                     if entry.len() < super::scope::MAX_OUTGOING_CALLS_PER_CALLEE {
                         entry.push(args.clone());
@@ -717,7 +727,8 @@ impl TypeChecker<'_> {
                 }
             } else {
                 if worker.base.scope_oracle.is_some()
-                    && let Some(fn_decl) = Self::extract_callee_func_decl(&callee)
+                    && let Some(fn_decl) = worker.base.resolve_callee_func_decl(&callee, 0)
+                    && worker.base.is_foreign_decl(&fn_decl)
                 {
                     let entry = worker.base.outgoing_calls.entry(CalleeKey::from_decl(&fn_decl)).or_default();
                     if entry.len() < super::scope::MAX_OUTGOING_CALLS_PER_CALLEE {
@@ -903,10 +914,75 @@ impl TypeChecker<'_> {
         bounds.lbs = next_lbs.into_iter().collect();
     }
 
-    pub(super) fn extract_callee_func_decl(callee: &Ty) -> Option<DeclExpr> {
+    pub(super) fn resolve_callee_func_decl(&self, callee: &Ty, depth: usize) -> Option<DeclExpr> {
+        if depth >= 6 {
+            return None;
+        }
         match callee {
-            Ty::Var(v) if matches!(v.def.as_ref(), Decl::Func(..)) => Some(v.def.clone()),
-            Ty::Union(items) => items.iter().find_map(Self::extract_callee_func_decl),
+            Ty::Var(v) => {
+                if matches!(v.def.as_ref(), Decl::Func(..)) {
+                    return Some(v.def.clone());
+                }
+                if let Some(bounds) = self.info.vars.get(&v.def) {
+                    let lbs: Vec<Ty> = bounds.bounds.bounds().read().lbs.iter().cloned().collect();
+                    for lb in lbs {
+                        if let Some(found) = self.resolve_callee_func_decl(&lb, depth + 1) {
+                            return Some(found);
+                        }
+                    }
+                }
+                None
+            }
+            Ty::Select(sel) => {
+                if let Some(mod_fid) = self.extract_module_fid(&sel.ty, 0)
+                    && let Some(target_ei) = self.ctx.expr_stage_by_id(mod_fid)
+                    && let Some(exp) = target_ei.exports.get(&sel.select)
+                    && let Expr::Decl(d) = exp
+                    && matches!(d.as_ref(), Decl::Func(..))
+                {
+                    return Some(d.clone());
+                }
+                None
+            }
+            Ty::Union(items) => items
+                .iter()
+                .find_map(|item| self.resolve_callee_func_decl(item, depth + 1)),
+            _ => None,
+        }
+    }
+
+    fn extract_module_fid(&self, ty: &Ty, depth: usize) -> Option<TypstFileId> {
+        if depth >= 6 {
+            return None;
+        }
+        match ty {
+            Ty::Builtin(BuiltinTy::Module(d)) => d.file_id(),
+            Ty::Var(v) => {
+                if let Some(fid) = v.def.file_id()
+                    && matches!(v.def.as_ref(), Decl::Module(..))
+                {
+                    return Some(fid);
+                }
+                if let Some(bounds) = self.info.vars.get(&v.def) {
+                    let b = bounds.bounds.bounds().read();
+                    let candidates: Vec<Ty> = b
+                        .lbs
+                        .iter()
+                        .chain(b.ubs.iter())
+                        .cloned()
+                        .collect();
+                    drop(b);
+                    for cand in candidates {
+                        if let Some(fid) = self.extract_module_fid(&cand, depth + 1) {
+                            return Some(fid);
+                        }
+                    }
+                }
+                None
+            }
+            Ty::Union(items) => items
+                .iter()
+                .find_map(|item| self.extract_module_fid(item, depth + 1)),
             _ => None,
         }
     }
@@ -1160,7 +1236,7 @@ impl TypeChecker<'_> {
 
         if self.scope_oracle.is_some()
             && let Ty::With(with) = &transform
-            && let Some(fn_decl) = Self::extract_callee_func_decl(&with.sig)
+            && let Some(fn_decl) = self.resolve_callee_func_decl(&with.sig, 0)
         {
             let entry = self.outgoing_calls.entry(CalleeKey::from_decl(&fn_decl)).or_default();
             if entry.len() < super::scope::MAX_OUTGOING_CALLS_PER_CALLEE {

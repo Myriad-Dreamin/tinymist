@@ -696,9 +696,23 @@ impl WitnessWalker {
         if seen_fids.insert(main_fid) {
             candidate_fids.push(main_fid);
         }
+        let ws_root = world
+            .entry_state()
+            .workspace_root()
+            .or_else(|| world.entry_state().root());
         for fid in world.shadow_ids() {
             if seen_fids.insert(fid) {
                 candidate_fids.push(fid);
+            }
+        }
+        if let Some(root) = &ws_root {
+            for path in world.shadow_paths() {
+                if let Ok(vp) = VirtualPath::virtualize(root, &path) {
+                    let fid = WorkspaceResolver::workspace_file(Some(root), vp);
+                    if seen_fids.insert(fid) {
+                        candidate_fids.push(fid);
+                    }
+                }
             }
         }
         for fid in world.depended_files() {
@@ -707,7 +721,7 @@ impl WitnessWalker {
             }
         }
         if candidate_fids.len() < MAX_WORKSPACE_SCAN_FILES
-            && let Some(root) = world.entry_state().workspace_root()
+            && let Some(root) = ws_root
         {
             let regex = PathKind::Source {
                 allow_package: false,
@@ -1702,7 +1716,7 @@ fn resolve_expr_from_introspector(
             if let Some(show_ty) = resolve_show_metadata_param(node, name, facts) {
                 return Some(show_ty);
             }
-            with_let_initializer(ctx, node, name, |def_node, init_expr| {
+            with_let_initializer(ctx, node, name, Some(id.span()), |def_node, init_expr| {
                 resolve_expr_from_introspector(ctx, def_node, init_expr, facts, depth + 1)
             })
         }
@@ -1736,7 +1750,7 @@ fn extract_state_key_from_expr(
             None
         }
         ast::Expr::Ident(id) => {
-            with_let_initializer(ctx, anchor, id.as_str(), |def_node, init_expr| {
+            with_let_initializer(ctx, anchor, id.as_str(), Some(id.span()), |def_node, init_expr| {
                 extract_state_key_from_expr(ctx, def_node, init_expr, depth + 1)
             })
         }
@@ -1781,7 +1795,7 @@ fn extract_query_metadata_elem_ty(
             )])))
         }
         ast::Expr::Ident(id) => {
-            with_let_initializer(ctx, anchor, id.as_str(), |def_node, init_expr| {
+            with_let_initializer(ctx, anchor, id.as_str(), Some(id.span()), |def_node, init_expr| {
                 extract_query_metadata_elem_ty(ctx, def_node, init_expr, facts, depth + 1)
             })
         }
@@ -1836,6 +1850,7 @@ fn with_let_initializer<R>(
     ctx: &Arc<SharedContext>,
     anchor: &LinkedNode,
     name: &str,
+    ident_span: Option<typst::syntax::Span>,
     f: impl FnOnce(&LinkedNode, ast::Expr) -> Option<R>,
 ) -> Option<R> {
     let target_offset = anchor.offset();
@@ -1865,9 +1880,10 @@ fn with_let_initializer<R>(
     }
 
     // 2. Fallback: cross-file imported binding via `def_of_span`.
-    let fid = anchor.span().id()?;
+    let lookup_span = ident_span.unwrap_or_else(|| anchor.span());
+    let fid = lookup_span.id().or_else(|| anchor.span().id())?;
     let source = ctx.source_by_id(fid).ok()?;
-    let def = ctx.def_of_span(&source, anchor.span())?;
+    let def = ctx.def_of_span(&source, lookup_span)?;
     let def_fid = def.decl.file_id()?;
     if def_fid == fid {
         return None;
@@ -2479,6 +2495,44 @@ entrypoint = "main.typ"
                 !stats.contains("analyze_expr"),
                 "heavy doc active typing must trigger 0 synchronous analyze_expr calls, got: {stats}"
             );
+        });
+    }
+
+    #[test]
+    fn cross_file_func_scope_import_multi_hop_and_if_not_none_squeezing() {
+        let sources = r#"
+// path: chain.typ
+#let f3(leaf) = {
+  if leaf != none {
+    let x = leaf.
+  }
+}
+#let f2(c2) = f3(c2.inner)
+#let f1(c1) = f2(c1)
+-----
+// path: main.typ
+#import "chain.typ": f1, f3
+#let run() = {
+  f3(none)
+  f1((inner: (color: blue, stroke: 2pt, dashed: true), outer: 1))
+}
+"#;
+        crate::tests::run_with_sources(sources, |verse, path| {
+            crate::tests::run_with_ctx(verse, path, &|ctx, path| {
+                let chain_src = ctx.source_by_path(&path.with_file_name("chain.typ")).unwrap();
+                let shared = ctx.shared_();
+                let off = chain_src.text().find("leaf.").unwrap() + 1;
+                let root = LinkedNode::new(chain_src.root());
+                let leaf_node = root.leaf_at_compat(off).unwrap();
+                let ty = shared
+                    .post_type_of_node(leaf_node)
+                    .expect("3-hop cross-file FuncScope witness must resolve leaf inside if != none");
+                let desc = format!("{ty:?}");
+                assert!(
+                    desc.contains("color") && desc.contains("stroke") && desc.contains("dashed"),
+                    "expected squeezed (color, stroke, dashed) record, got: {desc}"
+                );
+            });
         });
     }
 }

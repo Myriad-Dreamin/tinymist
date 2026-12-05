@@ -171,15 +171,21 @@ impl CompletionPair<'_, '_, '_> {
 
     /// Add completions for labels and references.
     pub fn label_completions_(&mut self, only_citation: bool, ref_label: bool) {
-        let (labels, split) = if let Some(facts) = self.worker.ctx.introspector_facts() {
+        let (mut labels, mut split) = if let Some(facts) = self.worker.ctx.introspector_facts() {
             facts.labels.as_ref().clone()
         } else if let Some(document) = self.worker.document {
             analyze_labels(document)
         } else {
-            self.worker
-                .ctx
-                .static_labels_and_bib(self.cursor.source.id())
+            (Vec::new(), 0)
         };
+        if labels.is_empty() {
+            let (static_labels, static_split) = self
+                .worker
+                .ctx
+                .static_labels_and_bib(self.cursor.source.id());
+            labels = static_labels;
+            split = static_split;
+        }
 
         let head = &self.cursor.text[..self.cursor.from];
         let at = head.ends_with('@');
