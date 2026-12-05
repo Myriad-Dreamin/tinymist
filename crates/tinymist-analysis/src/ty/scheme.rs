@@ -92,7 +92,8 @@ struct SchemeBuilder<'a> {
     discovered: Vec<DeclExpr>,
     discovered_set: FxHashSet<DeclExpr>,
     /// Guard against re-analyzing the same `(Ty, pol)` pair.
-    analyze_seen: FxHashSet<(Ty, bool)>,
+    analyze_seen_vars: FxHashSet<(DeclExpr, bool)>,
+    analyze_seen_nodes: FxHashSet<(std::mem::Discriminant<Ty>, usize, bool)>,
     /// Budget counter across analysis and reconstruction.
     budget: usize,
 
@@ -114,9 +115,16 @@ struct SchemeBuilder<'a> {
     active: FxHashSet<(DeclExpr, bool)>,
     /// Memo table for eliminated variables `(rep, pol) -> Ty`.
     rebuild_memo: FxHashMap<(DeclExpr, bool), Ty>,
+    /// Memo table for rebuilt interned compound DAG nodes `(disc, ptr, pol) -> Ty`.
+    rebuilt_nodes: FxHashMap<(std::mem::Discriminant<Ty>, usize, bool), Ty>,
+    /// Counter incremented whenever `rebuild` breaks an eliminated-var cycle
+    /// so partial cycle-broken results are never cached in `rebuilt_nodes`.
+    cycle_hits: usize,
 }
 
 impl<'a> SchemeBuilder<'a> {
+    const MAX_REBUILD_DEPTH: usize = 64;
+
     fn new(vars: &'a FxHashMap<DeclExpr, TypeVarBounds>) -> Self {
         Self {
             vars,
@@ -126,7 +134,8 @@ impl<'a> SchemeBuilder<'a> {
             direct_neg: FxHashSet::default(),
             discovered: Vec::new(),
             discovered_set: FxHashSet::default(),
-            analyze_seen: FxHashSet::default(),
+            analyze_seen_vars: FxHashSet::default(),
+            analyze_seen_nodes: FxHashSet::default(),
             budget: SCHEME_NODE_BUDGET,
             edges: FxHashMap::default(),
             scc_rep: FxHashMap::default(),
@@ -137,6 +146,8 @@ impl<'a> SchemeBuilder<'a> {
             scheme_vars: Vec::new(),
             active: FxHashSet::default(),
             rebuild_memo: FxHashMap::default(),
+            rebuilt_nodes: FxHashMap::default(),
+            cycle_hits: 0,
         }
     }
 
@@ -177,8 +188,22 @@ impl<'a> SchemeBuilder<'a> {
                 self.direct_neg.insert(v.def.clone());
             }
         }
-        if !self.take_budget() || !self.analyze_seen.insert((ty.clone(), pol)) {
+        if !self.take_budget() {
             return;
+        }
+        match ty {
+            Ty::Var(v) => {
+                if !self.analyze_seen_vars.insert((v.def.clone(), pol)) {
+                    return;
+                }
+            }
+            _ => {
+                if let Some((disc, addr)) = ty.interned_id()
+                    && !self.analyze_seen_nodes.insert((disc, addr, pol))
+                {
+                    return;
+                }
+            }
         }
 
         match ty {
@@ -577,11 +602,23 @@ impl<'a> SchemeBuilder<'a> {
     /// variables inline and replacing kept bipolar variables with their
     /// canonical `SchemeVar`.
     fn rebuild(&mut self, ty: &Ty, pol: bool) -> Ty {
-        if !self.take_budget() {
+        self.rebuild_inner(ty, pol, 0)
+    }
+
+    fn rebuild_inner(&mut self, ty: &Ty, pol: bool, depth: usize) -> Ty {
+        if depth > Self::MAX_REBUILD_DEPTH || !self.take_budget() {
             return Ty::Any;
         }
 
-        match ty {
+        let node_key = ty.interned_id().map(|(disc, addr)| (disc, addr, pol));
+        if let Some(key) = node_key
+            && let Some(cached) = self.rebuilt_nodes.get(&key)
+        {
+            return cached.clone();
+        }
+        let prev_cycles = self.cycle_hits;
+
+        let res = match ty {
             Ty::Var(v) => {
                 if !self.vars.contains_key(&v.def) {
                     return ty.clone();
@@ -600,6 +637,7 @@ impl<'a> SchemeBuilder<'a> {
                 }
                 if !self.active.insert(key.clone()) {
                     // Recursive cycle on an eliminated var: break cleanly.
+                    self.cycle_hits += 1;
                     return Ty::Any;
                 }
 
@@ -628,7 +666,7 @@ impl<'a> SchemeBuilder<'a> {
                     let mut acc = Vec::new();
                     let mut seen = FxHashSet::default();
                     for lb in raw_lbs {
-                        let r = self.rebuild(&lb, true);
+                        let r = self.rebuild_inner(&lb, true, depth + 1);
                         if !matches!(r, Ty::Any | Ty::Builtin(BuiltinTy::Never))
                             && seen.insert(r.clone())
                         {
@@ -661,7 +699,7 @@ impl<'a> SchemeBuilder<'a> {
                     let mut acc = Vec::new();
                     let mut seen = FxHashSet::default();
                     for ub in raw_ubs {
-                        let r = self.rebuild(&ub, false);
+                        let r = self.rebuild_inner(&ub, false, depth + 1);
                         if !matches!(r, Ty::Any) && seen.insert(r.clone()) {
                             acc.push(r);
                         }
@@ -680,28 +718,42 @@ impl<'a> SchemeBuilder<'a> {
                 result
             }
             Ty::Func(sig) => {
-                let inputs: Vec<Ty> = sig.inputs.iter().map(|t| self.rebuild(t, !pol)).collect();
-                let body = sig.body.as_ref().map(|b| self.rebuild(b, pol));
+                let inputs: Vec<Ty> = sig
+                    .inputs
+                    .iter()
+                    .map(|t| self.rebuild_inner(t, !pol, depth + 1))
+                    .collect();
+                let body = sig
+                    .body
+                    .as_ref()
+                    .map(|b| self.rebuild_inner(b, pol, depth + 1));
                 let mut next = sig.as_ref().clone();
                 next.inputs = inputs.into();
                 next.body = body;
                 Ty::Func(next.into())
             }
             Ty::With(with) => {
-                let nsig = self.rebuild(&with.sig, pol);
+                let nsig = self.rebuild_inner(&with.sig, pol, depth + 1);
                 let inputs: Vec<Ty> = with
                     .with
                     .inputs
                     .iter()
-                    .map(|t| self.rebuild(t, pol))
+                    .map(|t| self.rebuild_inner(t, pol, depth + 1))
                     .collect();
                 let mut next_with = with.with.as_ref().clone();
                 next_with.inputs = inputs.into();
                 Ty::With(SigWithTy::new(nsig.into(), next_with.into()))
             }
             Ty::Args(sig) | Ty::Pattern(sig) => {
-                let inputs: Vec<Ty> = sig.inputs.iter().map(|t| self.rebuild(t, pol)).collect();
-                let body = sig.body.as_ref().map(|b| self.rebuild(b, pol));
+                let inputs: Vec<Ty> = sig
+                    .inputs
+                    .iter()
+                    .map(|t| self.rebuild_inner(t, pol, depth + 1))
+                    .collect();
+                let body = sig
+                    .body
+                    .as_ref()
+                    .map(|b| self.rebuild_inner(b, pol, depth + 1));
                 let mut next = sig.as_ref().clone();
                 next.inputs = inputs.into();
                 next.body = body;
@@ -716,19 +768,19 @@ impl<'a> SchemeBuilder<'a> {
                 nrec.types = rec
                     .types
                     .iter()
-                    .map(|t| self.rebuild(t, pol))
+                    .map(|t| self.rebuild_inner(t, pol, depth + 1))
                     .collect::<Vec<_>>()
                     .into();
                 Ty::Dict(nrec.into())
             }
             Ty::WithRecord(ext) => {
-                let nbase = self.rebuild(&ext.base, pol);
+                let nbase = self.rebuild_inner(&ext.base, pol, depth + 1);
                 let mut nrec = ext.fields.as_ref().clone();
                 nrec.types = ext
                     .fields
                     .types
                     .iter()
-                    .map(|t| self.rebuild(t, pol))
+                    .map(|t| self.rebuild_inner(t, pol, depth + 1))
                     .collect::<Vec<_>>()
                     .into();
                 let fields = Interned::new(nrec);
@@ -737,11 +789,11 @@ impl<'a> SchemeBuilder<'a> {
                     other => Ty::WithRecord(RecordExtTy::new(other.into(), fields)),
                 }
             }
-            Ty::Array(elem) => Ty::Array(self.rebuild(elem, pol).into()),
+            Ty::Array(elem) => Ty::Array(self.rebuild_inner(elem, pol, depth + 1).into()),
             Ty::Tuple(elems) => Ty::Tuple(
                 elems
                     .iter()
-                    .map(|e| self.rebuild(e, pol))
+                    .map(|e| self.rebuild_inner(e, pol, depth + 1))
                     .collect::<Vec<_>>()
                     .into(),
             ),
@@ -749,7 +801,7 @@ impl<'a> SchemeBuilder<'a> {
                 let mut seen = FxHashSet::default();
                 let rebuilt: Vec<Ty> = items
                     .iter()
-                    .map(|t| self.rebuild(t, pol))
+                    .map(|t| self.rebuild_inner(t, pol, depth + 1))
                     .filter(|t| {
                         !matches!(t, Ty::Builtin(BuiltinTy::Never)) && seen.insert(t.clone())
                     })
@@ -757,44 +809,65 @@ impl<'a> SchemeBuilder<'a> {
                 Ty::from_types(rebuilt.into_iter())
             }
             Ty::Inter(items) => {
-                let rebuilt: Vec<Ty> = items.iter().map(|t| self.rebuild(t, pol)).collect();
+                let rebuilt: Vec<Ty> = items
+                    .iter()
+                    .map(|t| self.rebuild_inner(t, pol, depth + 1))
+                    .collect();
                 let raw = Ty::from_inter(rebuilt);
                 normalize_boolean(&raw)
             }
             Ty::Neg(inner) => {
-                let ni = self.rebuild(inner, !pol);
+                let ni = self.rebuild_inner(inner, !pol, depth + 1);
                 normalize_boolean(&Ty::Neg(ni.into()))
             }
             Ty::Param(p) => {
                 let mut np = p.as_ref().clone();
-                np.ty = self.rebuild(&p.ty, pol);
+                np.ty = self.rebuild_inner(&p.ty, pol, depth + 1);
                 Ty::Param(np.into())
             }
             Ty::Select(sel) => Ty::Select(SelectTy::new(
-                self.rebuild(&sel.ty, pol).into(),
+                self.rebuild_inner(&sel.ty, pol, depth + 1).into(),
                 sel.select.clone(),
             )),
-            Ty::Unary(u) => Ty::Unary(TypeUnary::new(u.op, self.rebuild(&u.lhs, pol))),
+            Ty::Unary(u) => Ty::Unary(TypeUnary::new(
+                u.op,
+                self.rebuild_inner(&u.lhs, pol, depth + 1),
+            )),
             Ty::Binary(b) => {
                 let [l, r] = b.operands();
                 Ty::Binary(TypeBinary::new(
                     b.op,
-                    self.rebuild(l, pol),
-                    self.rebuild(r, pol),
+                    self.rebuild_inner(l, pol, depth + 1),
+                    self.rebuild_inner(r, pol, depth + 1),
                 ))
             }
             Ty::If(if_ty) => Ty::If(IfTy::new(
-                self.rebuild(&if_ty.cond, pol).into(),
-                self.rebuild(&if_ty.then, pol).into(),
-                self.rebuild(&if_ty.else_, pol).into(),
+                self.rebuild_inner(&if_ty.cond, pol, depth + 1).into(),
+                self.rebuild_inner(&if_ty.then, pol, depth + 1).into(),
+                self.rebuild_inner(&if_ty.else_, pol, depth + 1).into(),
             )),
             Ty::Let(bounds) => {
-                let lbs: Vec<Ty> = bounds.lbs.iter().map(|t| self.rebuild(t, pol)).collect();
-                let ubs: Vec<Ty> = bounds.ubs.iter().map(|t| self.rebuild(t, !pol)).collect();
+                let lbs: Vec<Ty> = bounds
+                    .lbs
+                    .iter()
+                    .map(|t| self.rebuild_inner(t, pol, depth + 1))
+                    .collect();
+                let ubs: Vec<Ty> = bounds
+                    .ubs
+                    .iter()
+                    .map(|t| self.rebuild_inner(t, !pol, depth + 1))
+                    .collect();
                 Ty::Let(TypeBounds { lbs, ubs }.into())
             }
             Ty::Any | Ty::Boolean(_) | Ty::Builtin(_) | Ty::Value(_) => ty.clone(),
+        };
+
+        if let Some(key) = node_key
+            && self.cycle_hits == prev_cycles
+        {
+            self.rebuilt_nodes.insert(key, res.clone());
         }
+        res
     }
 
     /// Populate bounds on all surviving `SchemeVar`s (fixed point in case a

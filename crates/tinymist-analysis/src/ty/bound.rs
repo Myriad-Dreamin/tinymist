@@ -10,6 +10,12 @@ pub trait BoundChecker: Sized + TyCtx {
     /// Collects the bounds of a type.
     fn collect(&mut self, ty: &Ty, pol: bool);
 
+    /// Collects the bounds of a type while preserving the active traversal
+    /// context (cycle guard, step budget, and recursion depth limit).
+    fn collect_with_ctx(&mut self, ty: &Ty, pol: bool, _ctx: &mut BoundCheckContext) {
+        self.collect(ty, pol);
+    }
+
     /// Checks the bounds of a variable.
     fn check_var(&mut self, u: &Interned<TypeVar>, pol: bool, ctx: &mut BoundCheckContext) {
         ctx.check_var_rec(u, pol, self);
@@ -155,14 +161,27 @@ impl Ty {
 pub struct BoundCheckContext {
     visiting: FxHashSet<(DeclExpr, bool)>,
     steps: usize,
+    depth: usize,
 }
 
 impl BoundCheckContext {
     const STEP_BUDGET: usize = 100_000;
+    const MAX_DEPTH: usize = 64;
 
-    fn enter(&mut self) -> bool {
+    /// Enters one traversal step, enforcing both total step and recursion depth
+    /// limits. Callers that receive `true` must pair it with [`Self::leave`].
+    pub fn enter(&mut self) -> bool {
+        if self.steps >= Self::STEP_BUDGET || self.depth >= Self::MAX_DEPTH {
+            return false;
+        }
         self.steps += 1;
-        self.steps <= Self::STEP_BUDGET
+        self.depth += 1;
+        true
+    }
+
+    /// Leaves one traversal step previously entered via [`Self::enter`].
+    pub fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
     }
 
     /// Checks the bounds of multiple types.
@@ -185,6 +204,7 @@ impl BoundCheckContext {
 
         let key = (u.def.clone(), pol);
         if !self.visiting.insert(key.clone()) {
+            self.leave();
             return;
         }
 
@@ -194,10 +214,11 @@ impl BoundCheckContext {
         }
 
         self.visiting.remove(&key);
+        self.leave();
     }
 
     /// Checks the bounds of a type.
-    fn ty(&mut self, ty: &Ty, pol: bool, checker: &mut impl BoundChecker) {
+    pub fn ty(&mut self, ty: &Ty, pol: bool, checker: &mut impl BoundChecker) {
         if !self.enter() {
             return;
         }
@@ -208,7 +229,7 @@ impl BoundCheckContext {
             }
             Ty::Neg(_) => {}
             Ty::WithRecord(ext) => {
-                checker.collect(&Ty::Dict(ext.fields.clone()), pol);
+                checker.collect_with_ctx(&Ty::Dict(ext.fields.clone()), pol, self);
                 self.ty(&ext.base, pol, checker);
             }
             Ty::Let(u) => {
@@ -221,8 +242,10 @@ impl BoundCheckContext {
             // Ty::Unary(_) => {}
             // Ty::Binary(_) => {}
             // Ty::If(_) => {}
-            ty => checker.collect(ty, pol),
+            ty => checker.collect_with_ctx(ty, pol, self),
         }
+
+        self.leave();
     }
 }
 

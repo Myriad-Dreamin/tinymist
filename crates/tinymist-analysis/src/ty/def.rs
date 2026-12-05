@@ -159,6 +159,28 @@ impl Ty {
         matches!(self, Ty::Dict(..) | Ty::WithRecord(..))
     }
 
+    /// Returns a pointer-based identity `(discriminant, ptr_addr)` for
+    /// heap-interned compound `Ty` variants, suitable for O(1) DAG memoization
+    /// within a single traversal where all visited `Ty` values stay alive.
+    pub fn interned_id(&self) -> Option<(std::mem::Discriminant<Ty>, usize)> {
+        let addr = match self {
+            Ty::Func(x) | Ty::Args(x) | Ty::Pattern(x) => x.as_ref() as *const _ as usize,
+            Ty::With(x) => x.as_ref() as *const _ as usize,
+            Ty::Dict(x) => x.as_ref() as *const _ as usize,
+            Ty::WithRecord(x) => x.as_ref() as *const _ as usize,
+            Ty::Array(x) | Ty::Neg(x) => x.as_ref() as *const _ as usize,
+            Ty::Tuple(x) | Ty::Union(x) | Ty::Inter(x) => x.as_ref() as *const _ as usize,
+            Ty::Param(x) => x.as_ref() as *const _ as usize,
+            Ty::Select(x) => x.as_ref() as *const _ as usize,
+            Ty::Unary(x) => x.as_ref() as *const _ as usize,
+            Ty::Binary(x) => x.as_ref() as *const _ as usize,
+            Ty::If(x) => x.as_ref() as *const _ as usize,
+            Ty::Let(x) => x.as_ref() as *const _ as usize,
+            Ty::Any | Ty::Boolean(_) | Ty::Builtin(_) | Ty::Value(_) | Ty::Var(_) => return None,
+        };
+        Some((std::mem::discriminant(self), addr))
+    }
+
     /// Creates a union type from two types.
     pub fn union(lhs: Option<Ty>, rhs: Option<Ty>) -> Option<Ty> {
         Some(match (lhs, rhs) {

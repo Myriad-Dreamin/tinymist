@@ -758,17 +758,46 @@ impl TypeChecker<'_> {
             return ty.clone();
         }
         let mut cache = FxHashMap::default();
-        self.extrude_rec(ty, pol, target_level, &mut cache)
+        let mut node_cache = FxHashMap::default();
+        let mut steps = 0usize;
+        self.extrude_rec(
+            ty,
+            pol,
+            target_level,
+            &mut cache,
+            &mut node_cache,
+            0,
+            &mut steps,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn extrude_rec(
         &mut self,
         ty: &Ty,
         pol: bool,
         target_level: u32,
         cache: &mut FxHashMap<(DeclExpr, bool), Interned<TypeVar>>,
+        node_cache: &mut FxHashMap<(std::mem::Discriminant<Ty>, usize, bool), Ty>,
+        depth: usize,
+        steps: &mut usize,
     ) -> Ty {
-        match ty {
+        const MAX_EXTRUDE_DEPTH: usize = 64;
+        const MAX_EXTRUDE_STEPS: usize = 4_096;
+
+        if depth > MAX_EXTRUDE_DEPTH || *steps >= MAX_EXTRUDE_STEPS {
+            return ty.clone();
+        }
+        *steps += 1;
+
+        let node_key = ty.interned_id().map(|(disc, addr)| (disc, addr, pol));
+        if let Some(key) = node_key
+            && let Some(cached) = node_cache.get(&key)
+        {
+            return cached.clone();
+        }
+
+        let res = match ty {
             Ty::Any | Ty::Boolean(_) | Ty::Builtin(_) | Ty::Value(_) => ty.clone(),
             Ty::Var(v) => {
                 let lv = self.var_level(&v.def);
@@ -806,7 +835,15 @@ impl TypeChecker<'_> {
                         nvb.hints.pos.join_mut(&v_pos_hints);
                     }
                     for lb in v_lbs {
-                        let lb_ext = self.extrude_rec(&lb, true, target_level, cache);
+                        let lb_ext = self.extrude_rec(
+                            &lb,
+                            true,
+                            target_level,
+                            cache,
+                            node_cache,
+                            depth + 1,
+                            steps,
+                        );
                         self.constrain_ml(&lb_ext, &Ty::Var(nv.clone()));
                     }
                 } else {
@@ -832,7 +869,15 @@ impl TypeChecker<'_> {
                         nvb.hints.neg.join_mut(&v_neg_hints);
                     }
                     for ub in v_ubs {
-                        let ub_ext = self.extrude_rec(&ub, false, target_level, cache);
+                        let ub_ext = self.extrude_rec(
+                            &ub,
+                            false,
+                            target_level,
+                            cache,
+                            node_cache,
+                            depth + 1,
+                            steps,
+                        );
                         self.constrain_ml(&Ty::Var(nv.clone()), &ub_ext);
                     }
                 }
@@ -845,7 +890,15 @@ impl TypeChecker<'_> {
                     .inputs
                     .iter()
                     .map(|t| {
-                        let nt = self.extrude_rec(t, !pol, target_level, cache);
+                        let nt = self.extrude_rec(
+                            t,
+                            !pol,
+                            target_level,
+                            cache,
+                            node_cache,
+                            depth + 1,
+                            steps,
+                        );
                         if nt != *t {
                             changed = true;
                         }
@@ -853,29 +906,47 @@ impl TypeChecker<'_> {
                     })
                     .collect();
                 let body = sig.body.as_ref().map(|b| {
-                    let nb = self.extrude_rec(b, pol, target_level, cache);
+                    let nb =
+                        self.extrude_rec(b, pol, target_level, cache, node_cache, depth + 1, steps);
                     if nb != *b {
                         changed = true;
                     }
                     nb
                 });
                 if !changed {
-                    return ty.clone();
+                    ty.clone()
+                } else {
+                    let mut next = sig.as_ref().clone();
+                    next.inputs = inputs.into();
+                    next.body = body;
+                    Ty::Func(next.into())
                 }
-                let mut next = sig.as_ref().clone();
-                next.inputs = inputs.into();
-                next.body = body;
-                Ty::Func(next.into())
             }
             Ty::With(with) => {
-                let nsig = self.extrude_rec(&with.sig, pol, target_level, cache);
+                let nsig = self.extrude_rec(
+                    &with.sig,
+                    pol,
+                    target_level,
+                    cache,
+                    node_cache,
+                    depth + 1,
+                    steps,
+                );
                 let mut changed = nsig != *with.sig;
                 let inputs: Vec<Ty> = with
                     .with
                     .inputs
                     .iter()
                     .map(|t| {
-                        let nt = self.extrude_rec(t, pol, target_level, cache);
+                        let nt = self.extrude_rec(
+                            t,
+                            pol,
+                            target_level,
+                            cache,
+                            node_cache,
+                            depth + 1,
+                            steps,
+                        );
                         if nt != *t {
                             changed = true;
                         }
@@ -883,14 +954,16 @@ impl TypeChecker<'_> {
                     })
                     .collect();
                 if !changed {
-                    return ty.clone();
+                    ty.clone()
+                } else {
+                    let mut next_with = with.with.as_ref().clone();
+                    next_with.inputs = inputs.into();
+                    Ty::With(SigWithTy::new(nsig.into(), next_with.into()))
                 }
-                let mut next_with = with.with.as_ref().clone();
-                next_with.inputs = inputs.into();
-                Ty::With(SigWithTy::new(nsig.into(), next_with.into()))
             }
             Ty::Array(elem) => {
-                let ne = self.extrude_rec(elem, pol, target_level, cache);
+                let ne =
+                    self.extrude_rec(elem, pol, target_level, cache, node_cache, depth + 1, steps);
                 if ne == **elem {
                     ty.clone()
                 } else {
@@ -902,7 +975,15 @@ impl TypeChecker<'_> {
                 let next: Vec<Ty> = elems
                     .iter()
                     .map(|e| {
-                        let ne = self.extrude_rec(e, pol, target_level, cache);
+                        let ne = self.extrude_rec(
+                            e,
+                            pol,
+                            target_level,
+                            cache,
+                            node_cache,
+                            depth + 1,
+                            steps,
+                        );
                         if ne != *e {
                             changed = true;
                         }
@@ -921,7 +1002,15 @@ impl TypeChecker<'_> {
                     .types
                     .iter()
                     .map(|t| {
-                        let nt = self.extrude_rec(t, pol, target_level, cache);
+                        let nt = self.extrude_rec(
+                            t,
+                            pol,
+                            target_level,
+                            cache,
+                            node_cache,
+                            depth + 1,
+                            steps,
+                        );
                         if nt != *t {
                             changed = true;
                         }
@@ -929,21 +1018,38 @@ impl TypeChecker<'_> {
                     })
                     .collect();
                 if !changed {
-                    return ty.clone();
+                    ty.clone()
+                } else {
+                    let mut nrec = rec.as_ref().clone();
+                    nrec.types = next.into();
+                    Ty::Dict(nrec.into())
                 }
-                let mut nrec = rec.as_ref().clone();
-                nrec.types = next.into();
-                Ty::Dict(nrec.into())
             }
             Ty::WithRecord(ext) => {
-                let nbase = self.extrude_rec(&ext.base, pol, target_level, cache);
+                let nbase = self.extrude_rec(
+                    &ext.base,
+                    pol,
+                    target_level,
+                    cache,
+                    node_cache,
+                    depth + 1,
+                    steps,
+                );
                 let mut changed = nbase != *ext.base;
                 let next: Vec<Ty> = ext
                     .fields
                     .types
                     .iter()
                     .map(|t| {
-                        let nt = self.extrude_rec(t, pol, target_level, cache);
+                        let nt = self.extrude_rec(
+                            t,
+                            pol,
+                            target_level,
+                            cache,
+                            node_cache,
+                            depth + 1,
+                            steps,
+                        );
                         if nt != *t {
                             changed = true;
                         }
@@ -951,18 +1057,27 @@ impl TypeChecker<'_> {
                     })
                     .collect();
                 if !changed {
-                    return ty.clone();
+                    ty.clone()
+                } else {
+                    let mut nrec = ext.fields.as_ref().clone();
+                    nrec.types = next.into();
+                    Ty::WithRecord(RecordExtTy::new(nbase.into(), nrec.into()))
                 }
-                let mut nrec = ext.fields.as_ref().clone();
-                nrec.types = next.into();
-                Ty::WithRecord(RecordExtTy::new(nbase.into(), nrec.into()))
             }
             Ty::Union(items) => {
                 let mut changed = false;
                 let next: Vec<Ty> = items
                     .iter()
                     .map(|t| {
-                        let nt = self.extrude_rec(t, pol, target_level, cache);
+                        let nt = self.extrude_rec(
+                            t,
+                            pol,
+                            target_level,
+                            cache,
+                            node_cache,
+                            depth + 1,
+                            steps,
+                        );
                         if nt != *t {
                             changed = true;
                         }
@@ -980,7 +1095,15 @@ impl TypeChecker<'_> {
                 let next: Vec<Ty> = items
                     .iter()
                     .map(|t| {
-                        let nt = self.extrude_rec(t, pol, target_level, cache);
+                        let nt = self.extrude_rec(
+                            t,
+                            pol,
+                            target_level,
+                            cache,
+                            node_cache,
+                            depth + 1,
+                            steps,
+                        );
                         if nt != *t {
                             changed = true;
                         }
@@ -994,7 +1117,15 @@ impl TypeChecker<'_> {
                 }
             }
             Ty::Neg(inner) => {
-                let ni = self.extrude_rec(inner, !pol, target_level, cache);
+                let ni = self.extrude_rec(
+                    inner,
+                    !pol,
+                    target_level,
+                    cache,
+                    node_cache,
+                    depth + 1,
+                    steps,
+                );
                 if ni == **inner {
                     ty.clone()
                 } else {
@@ -1002,7 +1133,15 @@ impl TypeChecker<'_> {
                 }
             }
             Ty::Param(p) => {
-                let nt = self.extrude_rec(&p.ty, pol, target_level, cache);
+                let nt = self.extrude_rec(
+                    &p.ty,
+                    pol,
+                    target_level,
+                    cache,
+                    node_cache,
+                    depth + 1,
+                    steps,
+                );
                 if nt == p.ty {
                     ty.clone()
                 } else {
@@ -1012,7 +1151,15 @@ impl TypeChecker<'_> {
                 }
             }
             Ty::Select(sel) => {
-                let nt = self.extrude_rec(&sel.ty, pol, target_level, cache);
+                let nt = self.extrude_rec(
+                    &sel.ty,
+                    pol,
+                    target_level,
+                    cache,
+                    node_cache,
+                    depth + 1,
+                    steps,
+                );
                 if nt == *sel.ty {
                     ty.clone()
                 } else {
@@ -1020,7 +1167,15 @@ impl TypeChecker<'_> {
                 }
             }
             Ty::Unary(u) => {
-                let nl = self.extrude_rec(&u.lhs, pol, target_level, cache);
+                let nl = self.extrude_rec(
+                    &u.lhs,
+                    pol,
+                    target_level,
+                    cache,
+                    node_cache,
+                    depth + 1,
+                    steps,
+                );
                 if nl == u.lhs {
                     ty.clone()
                 } else {
@@ -1029,8 +1184,10 @@ impl TypeChecker<'_> {
             }
             Ty::Binary(b) => {
                 let [l, r] = b.operands();
-                let nl = self.extrude_rec(l, pol, target_level, cache);
-                let nr = self.extrude_rec(r, pol, target_level, cache);
+                let nl =
+                    self.extrude_rec(l, pol, target_level, cache, node_cache, depth + 1, steps);
+                let nr =
+                    self.extrude_rec(r, pol, target_level, cache, node_cache, depth + 1, steps);
                 if nl == *l && nr == *r {
                     ty.clone()
                 } else {
@@ -1038,9 +1195,33 @@ impl TypeChecker<'_> {
                 }
             }
             Ty::If(if_ty) => {
-                let nc = self.extrude_rec(&if_ty.cond, pol, target_level, cache);
-                let nt = self.extrude_rec(&if_ty.then, pol, target_level, cache);
-                let ne = self.extrude_rec(&if_ty.else_, pol, target_level, cache);
+                let nc = self.extrude_rec(
+                    &if_ty.cond,
+                    pol,
+                    target_level,
+                    cache,
+                    node_cache,
+                    depth + 1,
+                    steps,
+                );
+                let nt = self.extrude_rec(
+                    &if_ty.then,
+                    pol,
+                    target_level,
+                    cache,
+                    node_cache,
+                    depth + 1,
+                    steps,
+                );
+                let ne = self.extrude_rec(
+                    &if_ty.else_,
+                    pol,
+                    target_level,
+                    cache,
+                    node_cache,
+                    depth + 1,
+                    steps,
+                );
                 if nc == *if_ty.cond && nt == *if_ty.then && ne == *if_ty.else_ {
                     ty.clone()
                 } else {
@@ -1053,7 +1234,15 @@ impl TypeChecker<'_> {
                     .lbs
                     .iter()
                     .map(|t| {
-                        let nt = self.extrude_rec(t, pol, target_level, cache);
+                        let nt = self.extrude_rec(
+                            t,
+                            pol,
+                            target_level,
+                            cache,
+                            node_cache,
+                            depth + 1,
+                            steps,
+                        );
                         if nt != *t {
                             changed = true;
                         }
@@ -1064,7 +1253,15 @@ impl TypeChecker<'_> {
                     .ubs
                     .iter()
                     .map(|t| {
-                        let nt = self.extrude_rec(t, !pol, target_level, cache);
+                        let nt = self.extrude_rec(
+                            t,
+                            !pol,
+                            target_level,
+                            cache,
+                            node_cache,
+                            depth + 1,
+                            steps,
+                        );
                         if nt != *t {
                             changed = true;
                         }
@@ -1083,7 +1280,15 @@ impl TypeChecker<'_> {
                     .inputs
                     .iter()
                     .map(|t| {
-                        let nt = self.extrude_rec(t, pol, target_level, cache);
+                        let nt = self.extrude_rec(
+                            t,
+                            pol,
+                            target_level,
+                            cache,
+                            node_cache,
+                            depth + 1,
+                            steps,
+                        );
                         if nt != *t {
                             changed = true;
                         }
@@ -1091,17 +1296,23 @@ impl TypeChecker<'_> {
                     })
                     .collect();
                 if !changed {
-                    return ty.clone();
-                }
-                let mut next = sig.as_ref().clone();
-                next.inputs = inputs.into();
-                if matches!(ty, Ty::Args(_)) {
-                    Ty::Args(next.into())
+                    ty.clone()
                 } else {
-                    Ty::Pattern(next.into())
+                    let mut next = sig.as_ref().clone();
+                    next.inputs = inputs.into();
+                    if matches!(ty, Ty::Args(_)) {
+                        Ty::Args(next.into())
+                    } else {
+                        Ty::Pattern(next.into())
+                    }
                 }
             }
+        };
+
+        if let Some(key) = node_key {
+            node_cache.insert(key, res.clone());
         }
+        res
     }
 
     /// MLscript polymorphic instantiation: freshens every variable inside `ty`
@@ -1360,149 +1571,331 @@ impl TypeChecker<'_> {
             fresh_vars.push((sv, fv));
         }
 
+        if subst.is_empty() {
+            return scheme.body.clone();
+        }
+
+        let mut memo = FxHashMap::default();
         for (sv, fv) in fresh_vars {
             let fv_ty = Ty::Var(fv);
             for lb in &sv.lbs {
-                let lb_sub = Self::subst_scheme_vars(lb, &subst);
+                let lb_sub = Self::subst_scheme_vars(lb, &subst, &mut memo, 0);
                 self.constrain_ml(&lb_sub, &fv_ty);
             }
             for ub in &sv.ubs {
-                let ub_sub = Self::subst_scheme_vars(ub, &subst);
+                let ub_sub = Self::subst_scheme_vars(ub, &subst, &mut memo, 0);
                 self.constrain_ml(&fv_ty, &ub_sub);
             }
         }
 
-        Self::subst_scheme_vars(&scheme.body, &subst)
+        Self::subst_scheme_vars(&scheme.body, &subst, &mut memo, 0)
     }
 
-    fn subst_scheme_vars(ty: &Ty, subst: &FxHashMap<DeclExpr, Interned<TypeVar>>) -> Ty {
-        match ty {
+    fn subst_scheme_vars(
+        ty: &Ty,
+        subst: &FxHashMap<DeclExpr, Interned<TypeVar>>,
+        memo: &mut FxHashMap<(std::mem::Discriminant<Ty>, usize), Ty>,
+        depth: usize,
+    ) -> Ty {
+        const MAX_SUBST_DEPTH: usize = 64;
+        if depth > MAX_SUBST_DEPTH {
+            return ty.clone();
+        }
+
+        let node_key = ty.interned_id();
+        if let Some(key) = node_key
+            && let Some(cached) = memo.get(&key)
+        {
+            return cached.clone();
+        }
+
+        let res = match ty {
             Ty::Any | Ty::Boolean(_) | Ty::Builtin(_) | Ty::Value(_) => ty.clone(),
             Ty::Var(v) => subst
                 .get(&v.def)
                 .map(|fv| Ty::Var(fv.clone()))
                 .unwrap_or_else(|| ty.clone()),
             Ty::Func(sig) => {
-                let mut next = sig.as_ref().clone();
-                next.inputs = sig
+                let mut changed = false;
+                let inputs: Vec<Ty> = sig
                     .inputs
                     .iter()
-                    .map(|t| Self::subst_scheme_vars(t, subst))
-                    .collect::<Vec<_>>()
-                    .into();
-                next.body = sig.body.as_ref().map(|b| Self::subst_scheme_vars(b, subst));
-                Ty::Func(next.into())
+                    .map(|t| {
+                        let nt = Self::subst_scheme_vars(t, subst, memo, depth + 1);
+                        if nt != *t {
+                            changed = true;
+                        }
+                        nt
+                    })
+                    .collect();
+                let body = sig.body.as_ref().map(|b| {
+                    let nb = Self::subst_scheme_vars(b, subst, memo, depth + 1);
+                    if nb != *b {
+                        changed = true;
+                    }
+                    nb
+                });
+                if !changed {
+                    ty.clone()
+                } else {
+                    let mut next = sig.as_ref().clone();
+                    next.inputs = inputs.into();
+                    next.body = body;
+                    Ty::Func(next.into())
+                }
             }
             Ty::With(with) => {
-                let nsig = Self::subst_scheme_vars(&with.sig, subst);
-                let mut next_with = with.with.as_ref().clone();
-                next_with.inputs = with
+                let nsig = Self::subst_scheme_vars(&with.sig, subst, memo, depth + 1);
+                let mut changed = nsig != *with.sig;
+                let inputs: Vec<Ty> = with
                     .with
                     .inputs
                     .iter()
-                    .map(|t| Self::subst_scheme_vars(t, subst))
-                    .collect::<Vec<_>>()
-                    .into();
-                Ty::With(SigWithTy::new(nsig.into(), next_with.into()))
+                    .map(|t| {
+                        let nt = Self::subst_scheme_vars(t, subst, memo, depth + 1);
+                        if nt != *t {
+                            changed = true;
+                        }
+                        nt
+                    })
+                    .collect();
+                if !changed {
+                    ty.clone()
+                } else {
+                    let mut next_with = with.with.as_ref().clone();
+                    next_with.inputs = inputs.into();
+                    Ty::With(SigWithTy::new(nsig.into(), next_with.into()))
+                }
             }
             Ty::Args(sig) | Ty::Pattern(sig) => {
-                let mut next = sig.as_ref().clone();
-                next.inputs = sig
+                let mut changed = false;
+                let inputs: Vec<Ty> = sig
                     .inputs
                     .iter()
-                    .map(|t| Self::subst_scheme_vars(t, subst))
-                    .collect::<Vec<_>>()
-                    .into();
-                next.body = sig.body.as_ref().map(|b| Self::subst_scheme_vars(b, subst));
-                if matches!(ty, Ty::Args(_)) {
-                    Ty::Args(next.into())
+                    .map(|t| {
+                        let nt = Self::subst_scheme_vars(t, subst, memo, depth + 1);
+                        if nt != *t {
+                            changed = true;
+                        }
+                        nt
+                    })
+                    .collect();
+                let body = sig.body.as_ref().map(|b| {
+                    let nb = Self::subst_scheme_vars(b, subst, memo, depth + 1);
+                    if nb != *b {
+                        changed = true;
+                    }
+                    nb
+                });
+                if !changed {
+                    ty.clone()
                 } else {
-                    Ty::Pattern(next.into())
+                    let mut next = sig.as_ref().clone();
+                    next.inputs = inputs.into();
+                    next.body = body;
+                    if matches!(ty, Ty::Args(_)) {
+                        Ty::Args(next.into())
+                    } else {
+                        Ty::Pattern(next.into())
+                    }
                 }
             }
             Ty::Dict(rec) => {
-                let mut nrec = rec.as_ref().clone();
-                nrec.types = rec
+                let mut changed = false;
+                let types: Vec<Ty> = rec
                     .types
                     .iter()
-                    .map(|t| Self::subst_scheme_vars(t, subst))
-                    .collect::<Vec<_>>()
-                    .into();
-                Ty::Dict(nrec.into())
+                    .map(|t| {
+                        let nt = Self::subst_scheme_vars(t, subst, memo, depth + 1);
+                        if nt != *t {
+                            changed = true;
+                        }
+                        nt
+                    })
+                    .collect();
+                if !changed {
+                    ty.clone()
+                } else {
+                    let mut nrec = rec.as_ref().clone();
+                    nrec.types = types.into();
+                    Ty::Dict(nrec.into())
+                }
             }
             Ty::WithRecord(ext) => {
-                let nbase = Self::subst_scheme_vars(&ext.base, subst);
-                let mut nrec = ext.fields.as_ref().clone();
-                nrec.types = ext
+                let nbase = Self::subst_scheme_vars(&ext.base, subst, memo, depth + 1);
+                let mut changed = nbase != *ext.base;
+                let types: Vec<Ty> = ext
                     .fields
                     .types
                     .iter()
-                    .map(|t| Self::subst_scheme_vars(t, subst))
-                    .collect::<Vec<_>>()
-                    .into();
-                Ty::WithRecord(RecordExtTy::new(nbase.into(), nrec.into()))
+                    .map(|t| {
+                        let nt = Self::subst_scheme_vars(t, subst, memo, depth + 1);
+                        if nt != *t {
+                            changed = true;
+                        }
+                        nt
+                    })
+                    .collect();
+                if !changed {
+                    ty.clone()
+                } else {
+                    let mut nrec = ext.fields.as_ref().clone();
+                    nrec.types = types.into();
+                    Ty::WithRecord(RecordExtTy::new(nbase.into(), nrec.into()))
+                }
             }
-            Ty::Array(elem) => Ty::Array(Self::subst_scheme_vars(elem, subst).into()),
-            Ty::Tuple(elems) => Ty::Tuple(
-                elems
+            Ty::Array(elem) => {
+                let ne = Self::subst_scheme_vars(elem, subst, memo, depth + 1);
+                if ne == **elem {
+                    ty.clone()
+                } else {
+                    Ty::Array(ne.into())
+                }
+            }
+            Ty::Tuple(elems) => {
+                let mut changed = false;
+                let next: Vec<Ty> = elems
                     .iter()
-                    .map(|e| Self::subst_scheme_vars(e, subst))
-                    .collect::<Vec<_>>()
-                    .into(),
-            ),
-            Ty::Union(items) => Ty::Union(
-                items
+                    .map(|e| {
+                        let ne = Self::subst_scheme_vars(e, subst, memo, depth + 1);
+                        if ne != *e {
+                            changed = true;
+                        }
+                        ne
+                    })
+                    .collect();
+                if !changed {
+                    ty.clone()
+                } else {
+                    Ty::Tuple(next.into())
+                }
+            }
+            Ty::Union(items) => {
+                let mut changed = false;
+                let next: Vec<Ty> = items
                     .iter()
-                    .map(|t| Self::subst_scheme_vars(t, subst))
-                    .collect::<Vec<_>>()
-                    .into(),
-            ),
-            Ty::Inter(items) => Ty::from_inter(
-                items
+                    .map(|t| {
+                        let nt = Self::subst_scheme_vars(t, subst, memo, depth + 1);
+                        if nt != *t {
+                            changed = true;
+                        }
+                        nt
+                    })
+                    .collect();
+                if !changed {
+                    ty.clone()
+                } else {
+                    Ty::Union(next.into())
+                }
+            }
+            Ty::Inter(items) => {
+                let mut changed = false;
+                let next: Vec<Ty> = items
                     .iter()
-                    .map(|t| Self::subst_scheme_vars(t, subst))
-                    .collect::<Vec<_>>(),
-            ),
-            Ty::Neg(inner) => Ty::Neg(Self::subst_scheme_vars(inner, subst).into()),
+                    .map(|t| {
+                        let nt = Self::subst_scheme_vars(t, subst, memo, depth + 1);
+                        if nt != *t {
+                            changed = true;
+                        }
+                        nt
+                    })
+                    .collect();
+                if !changed {
+                    ty.clone()
+                } else {
+                    Ty::from_inter(next)
+                }
+            }
+            Ty::Neg(inner) => {
+                let ni = Self::subst_scheme_vars(inner, subst, memo, depth + 1);
+                if ni == **inner {
+                    ty.clone()
+                } else {
+                    Ty::Neg(ni.into())
+                }
+            }
             Ty::Param(p) => {
-                let mut np = p.as_ref().clone();
-                np.ty = Self::subst_scheme_vars(&p.ty, subst);
-                Ty::Param(np.into())
+                let nt = Self::subst_scheme_vars(&p.ty, subst, memo, depth + 1);
+                if nt == p.ty {
+                    ty.clone()
+                } else {
+                    let mut np = p.as_ref().clone();
+                    np.ty = nt;
+                    Ty::Param(np.into())
+                }
             }
-            Ty::Select(sel) => Ty::Select(SelectTy::new(
-                Self::subst_scheme_vars(&sel.ty, subst).into(),
-                sel.select.clone(),
-            )),
-            Ty::Unary(u) => Ty::Unary(TypeUnary::new(u.op, Self::subst_scheme_vars(&u.lhs, subst))),
+            Ty::Select(sel) => {
+                let nt = Self::subst_scheme_vars(&sel.ty, subst, memo, depth + 1);
+                if nt == *sel.ty {
+                    ty.clone()
+                } else {
+                    Ty::Select(SelectTy::new(nt.into(), sel.select.clone()))
+                }
+            }
+            Ty::Unary(u) => {
+                let nl = Self::subst_scheme_vars(&u.lhs, subst, memo, depth + 1);
+                if nl == u.lhs {
+                    ty.clone()
+                } else {
+                    Ty::Unary(TypeUnary::new(u.op, nl))
+                }
+            }
             Ty::Binary(b) => {
                 let [l, r] = b.operands();
-                Ty::Binary(TypeBinary::new(
-                    b.op,
-                    Self::subst_scheme_vars(l, subst),
-                    Self::subst_scheme_vars(r, subst),
-                ))
-            }
-            Ty::If(if_ty) => Ty::If(IfTy::new(
-                Self::subst_scheme_vars(&if_ty.cond, subst).into(),
-                Self::subst_scheme_vars(&if_ty.then, subst).into(),
-                Self::subst_scheme_vars(&if_ty.else_, subst).into(),
-            )),
-            Ty::Let(bounds) => Ty::Let(
-                TypeBounds {
-                    lbs: bounds
-                        .lbs
-                        .iter()
-                        .map(|t| Self::subst_scheme_vars(t, subst))
-                        .collect(),
-                    ubs: bounds
-                        .ubs
-                        .iter()
-                        .map(|t| Self::subst_scheme_vars(t, subst))
-                        .collect(),
+                let nl = Self::subst_scheme_vars(l, subst, memo, depth + 1);
+                let nr = Self::subst_scheme_vars(r, subst, memo, depth + 1);
+                if nl == *l && nr == *r {
+                    ty.clone()
+                } else {
+                    Ty::Binary(TypeBinary::new(b.op, nl, nr))
                 }
-                .into(),
-            ),
+            }
+            Ty::If(if_ty) => {
+                let nc = Self::subst_scheme_vars(&if_ty.cond, subst, memo, depth + 1);
+                let nt = Self::subst_scheme_vars(&if_ty.then, subst, memo, depth + 1);
+                let ne = Self::subst_scheme_vars(&if_ty.else_, subst, memo, depth + 1);
+                if nc == *if_ty.cond && nt == *if_ty.then && ne == *if_ty.else_ {
+                    ty.clone()
+                } else {
+                    Ty::If(IfTy::new(nc.into(), nt.into(), ne.into()))
+                }
+            }
+            Ty::Let(bounds) => {
+                let mut changed = false;
+                let lbs: Vec<Ty> = bounds
+                    .lbs
+                    .iter()
+                    .map(|t| {
+                        let nt = Self::subst_scheme_vars(t, subst, memo, depth + 1);
+                        if nt != *t {
+                            changed = true;
+                        }
+                        nt
+                    })
+                    .collect();
+                let ubs: Vec<Ty> = bounds
+                    .ubs
+                    .iter()
+                    .map(|t| {
+                        let nt = Self::subst_scheme_vars(t, subst, memo, depth + 1);
+                        if nt != *t {
+                            changed = true;
+                        }
+                        nt
+                    })
+                    .collect();
+                if !changed {
+                    ty.clone()
+                } else {
+                    Ty::Let(TypeBounds { lbs, ubs }.into())
+                }
+            }
+        };
+
+        if let Some(key) = node_key {
+            memo.insert(key, res.clone());
         }
+        res
     }
 }
 
