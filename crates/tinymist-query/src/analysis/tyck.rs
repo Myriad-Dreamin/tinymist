@@ -31,7 +31,7 @@ pub(crate) use select::*;
 pub(crate) use solver::*;
 pub(crate) use witness::{
     CalleeWitnessCache, ReverseCallIndex, apply_concrete_witness_overlay,
-    observed_witness_for_param,
+    apply_introspector_witness_overlay, observed_witness_for_param,
 };
 
 /// Owns all type-check state for one stable dependency component.

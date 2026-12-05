@@ -171,10 +171,15 @@ impl CompletionPair<'_, '_, '_> {
 
     /// Add completions for labels and references.
     pub fn label_completions_(&mut self, only_citation: bool, ref_label: bool) {
-        let Some(document) = self.worker.document else {
-            return;
+        let (labels, split) = if let Some(facts) = self.worker.ctx.introspector_facts() {
+            facts.labels.as_ref().clone()
+        } else if let Some(document) = self.worker.document {
+            analyze_labels(document)
+        } else {
+            self.worker
+                .ctx
+                .static_labels_and_bib(self.cursor.source.id())
         };
-        let (labels, split) = analyze_labels(document);
 
         let head = &self.cursor.text[..self.cursor.from];
         let at = head.ends_with('@');

@@ -1547,6 +1547,366 @@ fn extract_ast_eq_predicate(
     (Vec::new(), Vec::new())
 }
 
+
+/// Read-only Layer 2 overlay backed by zero-cost `IntrospectorFacts`
+/// (`State::select_any()` + `MetadataElem::ELEM.select()`), resolving:
+/// - `state("k", ...).get()` / `.at(...)` / `.final()` (and `let s = state("k", ...); s.get()`)
+/// - `query(<lbl>).first().value` / `.last().value` / `.at(i).value` (and `query(metadata)`)
+/// - `#show metadata: it => it.value.` and `#show <lbl>: it => it.value.`
+/// - Local variable aliases of the above (`let cur = s.get(); cur.`)
+///
+/// Strictly read-only (never mutates Layer 1 `ScopeTypeInfo`) and respects
+/// enclosing `if x != none` / `type(x) == dictionary` flow predicates.
+pub(crate) fn apply_introspector_witness_overlay(
+    ctx: &Arc<SharedContext>,
+    node: &LinkedNode,
+    ei: &ExprInfo,
+    ty_chk: &TypeInfo,
+    current: Ty,
+) -> Ty {
+    let _ = (ei, ty_chk);
+    if !needs_introspector_overlay(&current) {
+        return current;
+    }
+    let Some(facts) = ctx.introspector_facts() else {
+        return current;
+    };
+    if facts.states.is_empty() && facts.metadata_by_label.is_empty() && facts.all_metadata.is_none()
+    {
+        return current;
+    }
+
+    let Some(mut resolved) = resolve_node_from_introspector(ctx, node, &facts, 0) else {
+        return current;
+    };
+
+    // Squeeze through enclosing flow predicates if `node` is an identifier.
+    if let Some(ast::Expr::Ident(id)) = node.cast::<ast::Expr>() {
+        let preds = collect_enclosing_flow_predicates(node);
+        if let Some(pred) = preds.get(id.as_str()) {
+            let narrowed =
+                normalize_boolean(&Ty::from_inter([resolved.clone(), pred.clone()].into_iter()));
+            if !matches!(narrowed, Ty::Builtin(BuiltinTy::Never) | Ty::Any) {
+                resolved = narrowed;
+            }
+        }
+    }
+
+    if is_trivial_witness(&resolved) {
+        return current;
+    }
+
+    if matches!(current, Ty::Any)
+        || is_unresolved_select(&current)
+        || is_bare_dict_ty(&current)
+        || is_open_narrowed_ty(&current)
+        || matches!(
+            current,
+            Ty::Builtin(BuiltinTy::None | BuiltinTy::Content(_))
+        )
+    {
+        resolved
+    } else {
+        Ty::from_types([current, resolved].into_iter())
+    }
+}
+
+fn needs_introspector_overlay(ty: &Ty) -> bool {
+    needs_witness_overlay(ty)
+        || matches!(ty, Ty::Builtin(BuiltinTy::None | BuiltinTy::Content(_)))
+}
+
+fn resolve_node_from_introspector(
+    ctx: &Arc<SharedContext>,
+    node: &LinkedNode,
+    facts: &tinymist_analysis::IntrospectorFacts,
+    depth: u8,
+) -> Option<Ty> {
+    if depth >= 4 {
+        return None;
+    }
+
+    if let Some(expr) = node.cast::<ast::Expr>() {
+        if let Some(ty) = resolve_expr_from_introspector(ctx, node, expr, facts, depth) {
+            return Some(ty);
+        }
+    }
+
+    if let Some(parent) = node.parent()
+        && matches!(
+            parent.kind(),
+            SyntaxKind::FuncCall | SyntaxKind::FieldAccess | SyntaxKind::Parenthesized
+        )
+        && let Some(expr) = parent.cast::<ast::Expr>()
+    {
+        if let Some(ty) = resolve_expr_from_introspector(ctx, parent, expr, facts, depth) {
+            return Some(ty);
+        }
+    }
+
+    None
+}
+
+fn resolve_expr_from_introspector(
+    ctx: &Arc<SharedContext>,
+    node: &LinkedNode,
+    expr: ast::Expr,
+    facts: &tinymist_analysis::IntrospectorFacts,
+    depth: u8,
+) -> Option<Ty> {
+    if depth >= 4 {
+        return None;
+    }
+    match expr {
+        ast::Expr::Parenthesized(p) => {
+            resolve_expr_from_introspector(ctx, node, p.expr(), facts, depth + 1)
+        }
+        ast::Expr::FuncCall(call) => {
+            if let ast::Expr::FieldAccess(fa) = call.callee() {
+                let method = fa.field().as_str();
+                if matches!(method, "get" | "at" | "final")
+                    && let Some(key) = extract_state_key_from_expr(ctx, node, fa.target(), depth)
+                    && let Some(ty) = facts.states.get(key.as_str())
+                {
+                    return Some(ty.clone());
+                }
+                if matches!(method, "first" | "last" | "at")
+                    && let Some(meta_ty) =
+                        extract_query_metadata_elem_ty(ctx, node, fa.target(), facts, depth)
+                {
+                    return Some(meta_ty);
+                }
+            }
+            if let Some(meta_ty) = extract_query_metadata_elem_ty(ctx, node, expr, facts, depth) {
+                return Some(Ty::Array(meta_ty.into()));
+            }
+            None
+        }
+        ast::Expr::FieldAccess(fa) => {
+            let field_name = fa.field().as_str();
+            let target_ty =
+                resolve_expr_from_introspector(ctx, node, fa.target(), facts, depth + 1)?;
+            let empty_ti = TypeInfo::default();
+            let projected = empty_ti.simplify(
+                Ty::Select(SelectTy::new(
+                    target_ty.into(),
+                    Interned::new_str(field_name),
+                )),
+                false,
+            );
+            (!is_unresolved_select(&projected) && !is_trivial_witness(&projected))
+                .then_some(projected)
+        }
+        ast::Expr::Ident(id) => {
+            let name = id.as_str();
+            if let Some(show_ty) = resolve_show_metadata_param(node, name, facts) {
+                return Some(show_ty);
+            }
+            with_let_initializer(ctx, node, name, |def_node, init_expr| {
+                resolve_expr_from_introspector(ctx, def_node, init_expr, facts, depth + 1)
+            })
+        }
+        _ => None,
+    }
+}
+
+fn extract_state_key_from_expr(
+    ctx: &Arc<SharedContext>,
+    anchor: &LinkedNode,
+    expr: ast::Expr,
+    depth: u8,
+) -> Option<EcoString> {
+    if depth >= 4 {
+        return None;
+    }
+    match expr {
+        ast::Expr::Parenthesized(p) => extract_state_key_from_expr(ctx, anchor, p.expr(), depth + 1),
+        ast::Expr::FuncCall(call) => {
+            let is_state = match call.callee() {
+                ast::Expr::Ident(id) => id.as_str() == "state",
+                ast::Expr::FieldAccess(fa) => fa.field().as_str() == "state",
+                _ => false,
+            };
+            if !is_state {
+                return None;
+            }
+            if let Some(ast::Arg::Pos(ast::Expr::Str(s))) = call.args().items().next() {
+                return Some(s.get());
+            }
+            None
+        }
+        ast::Expr::Ident(id) => {
+            with_let_initializer(ctx, anchor, id.as_str(), |def_node, init_expr| {
+                extract_state_key_from_expr(ctx, def_node, init_expr, depth + 1)
+            })
+        }
+        _ => None,
+    }
+}
+
+fn extract_query_metadata_elem_ty(
+    ctx: &Arc<SharedContext>,
+    anchor: &LinkedNode,
+    expr: ast::Expr,
+    facts: &tinymist_analysis::IntrospectorFacts,
+    depth: u8,
+) -> Option<Ty> {
+    if depth >= 4 {
+        return None;
+    }
+    match expr {
+        ast::Expr::Parenthesized(p) => {
+            extract_query_metadata_elem_ty(ctx, anchor, p.expr(), facts, depth + 1)
+        }
+        ast::Expr::FuncCall(call) => {
+            let is_query = match call.callee() {
+                ast::Expr::Ident(id) => id.as_str() == "query",
+                ast::Expr::FieldAccess(fa) => fa.field().as_str() == "query",
+                _ => false,
+            };
+            if !is_query {
+                return None;
+            }
+            let Some(ast::Arg::Pos(sel)) = call.args().items().next() else {
+                return None;
+            };
+            let val_ty = match sel {
+                ast::Expr::Label(lbl) => facts.metadata_by_label.get(lbl.get()).cloned()?,
+                ast::Expr::Ident(id) if id.as_str() == "metadata" => facts.all_metadata.clone()?,
+                _ => return None,
+            };
+            Some(Ty::Dict(RecordTy::new(vec![(
+                Interned::new_str("value"),
+                val_ty,
+            )])))
+        }
+        ast::Expr::Ident(id) => {
+            with_let_initializer(ctx, anchor, id.as_str(), |def_node, init_expr| {
+                extract_query_metadata_elem_ty(ctx, def_node, init_expr, facts, depth + 1)
+            })
+        }
+        _ => None,
+    }
+}
+
+fn resolve_show_metadata_param(
+    node: &LinkedNode,
+    ident_name: &str,
+    facts: &tinymist_analysis::IntrospectorFacts,
+) -> Option<Ty> {
+    let mut cur = node.parent();
+    while let Some(anc) = cur {
+        if anc.kind() == SyntaxKind::Closure
+            && let Some(closure) = anc.cast::<ast::Closure>()
+        {
+            let first_param = closure.params().children().next().and_then(|p| match p {
+                ast::Param::Pos(ast::Pattern::Normal(ast::Expr::Ident(id))) => Some(id.as_str()),
+                _ => None,
+            });
+            if first_param == Some(ident_name)
+                && let Some(show_node) = anc.parent()
+                && show_node.kind() == SyntaxKind::ShowRule
+                && let Some(show) = show_node.cast::<ast::ShowRule>()
+                && let Some(sel) = show.selector()
+            {
+                let val_ty = match sel {
+                    ast::Expr::Ident(id) if id.as_str() == "metadata" => {
+                        facts.all_metadata.clone()
+                    }
+                    ast::Expr::Label(lbl) => facts.metadata_by_label.get(lbl.get()).cloned(),
+                    _ => None,
+                };
+                if let Some(vt) = val_ty {
+                    return Some(Ty::Dict(RecordTy::new(vec![(
+                        Interned::new_str("value"),
+                        vt,
+                    )])));
+                }
+            }
+        }
+        cur = anc.parent();
+    }
+    None
+}
+
+/// Finds the nearest preceding `let <name> = <init>` in enclosing blocks/root
+/// (or across imports via `def_of_span`) and invokes `f` on `(def_node, init_expr)`
+/// without any heap leaking.
+fn with_let_initializer<R>(
+    ctx: &Arc<SharedContext>,
+    anchor: &LinkedNode,
+    name: &str,
+    f: impl FnOnce(&LinkedNode, ast::Expr) -> Option<R>,
+) -> Option<R> {
+    let target_offset = anchor.offset();
+
+    // 1. Search enclosing lexical blocks and file root in the current syntax tree.
+    let mut cur = anchor.parent();
+    while let Some(anc) = cur {
+        if matches!(
+            anc.kind(),
+            SyntaxKind::CodeBlock | SyntaxKind::ContentBlock | SyntaxKind::Markup | SyntaxKind::Code
+        ) {
+            // Walk children preceding `target_offset` in reverse so the nearest shadowing binding wins.
+            let children: Vec<LinkedNode> = anc
+                .children()
+                .filter(|c| c.offset() < target_offset)
+                .collect();
+            for child in children.into_iter().rev() {
+                if let Some(let_node) = find_direct_let_binding(&child, name)
+                    && let Some(lb) = let_node.cast::<ast::LetBinding>()
+                    && let Some(init) = lb.init()
+                {
+                    return f(&let_node, init);
+                }
+            }
+        }
+        cur = anc.parent();
+    }
+
+    // 2. Fallback: cross-file imported binding via `def_of_span`.
+    let fid = anchor.span().id()?;
+    let source = ctx.source_by_id(fid).ok()?;
+    let def = ctx.def_of_span(&source, anchor.span())?;
+    let def_fid = def.decl.file_id()?;
+    if def_fid == fid {
+        return None;
+    }
+    let def_source = ctx.source_by_id(def_fid).ok()?;
+    let def_root = LinkedNode::new(def_source.root());
+    let def_leaf = def_root.find(def.decl.span())?;
+    let mut anc = Some(def_leaf);
+    while let Some(n) = anc {
+        if n.kind() == SyntaxKind::LetBinding
+            && let Some(lb) = n.cast::<ast::LetBinding>()
+            && let Some(init) = lb.init()
+        {
+            return f(&n, init);
+        }
+        anc = n.parent().cloned();
+    }
+    None
+}
+
+fn find_direct_let_binding<'a>(node: &LinkedNode<'a>, name: &str) -> Option<LinkedNode<'a>> {
+    match node.kind() {
+        SyntaxKind::LetBinding => {
+            let lb = node.cast::<ast::LetBinding>()?;
+            if let ast::LetBindingKind::Normal(ast::Pattern::Normal(ast::Expr::Ident(id))) =
+                lb.kind()
+                && id.as_str() == name
+            {
+                return Some(node.clone());
+            }
+            None
+        }
+        SyntaxKind::Hash => node
+            .children()
+            .find_map(|c| find_direct_let_binding(&c, name)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1888,6 +2248,190 @@ entrypoint = "main.typ"
                     "with typing_from_template_documents=true, template must supply (paper, theme), got: {desc}"
                 );
             }
+        });
+    }
+
+    #[test]
+    fn introspector_extracts_state_set_and_update_fn_and_survives_broken_syntax() {
+        let sources = r#"
+// path: main.typ
+#let cfg = state("theme-cfg", (:))
+#cfg.update((accent: red, font: "Inter"))
+#cfg.update(c => {
+  c.insert("radius", 4pt)
+  c
+})
+
+#let inspect() = context {
+  let cur = cfg.get()
+  let a = cur.accent
+  let r = cur.radius
+  [#a #r]
+}
+#inspect()
+"#;
+        crate::tests::run_with_sources(sources, |verse, path| {
+            let analysis = Arc::new(Analysis::default());
+
+            // Revision 1: compile document so `success_doc` populates `IntrospectorFacts`.
+            let world1 = verse.snapshot();
+            let doc1 = typst::compile::<tinymist_std::typst::TypstPagedDocument>(&world1)
+                .output
+                .expect("test doc must compile");
+            let mut cs1 = tinymist_project::CompileSnapshot::from_world(world1);
+            cs1.success_doc = Some(tinymist_std::typst::TypstDocument::Paged(Arc::new(doc1)));
+            let snap1 = WorldComputeGraph::new(cs1);
+            {
+                let ctx = analysis.enter(snap1);
+                let shared = ctx.shared_();
+                let src = shared.source_by_path(&path).unwrap();
+                let root = LinkedNode::new(src.root());
+                let off = src.text().find("cur.accent").unwrap();
+                let ty = shared
+                    .post_type_of_node(root.leaf_at_compat(off + 1).unwrap())
+                    .expect("IntrospectorFacts must resolve cur = cfg.get()");
+                let desc = format!("{ty:?}");
+                assert!(
+                    desc.contains("accent") && desc.contains("font") && desc.contains("radius"),
+                    "expected Introspector state replay to yield accent, font, radius; got: {desc}"
+                );
+            }
+
+            // Revision 2: simulate broken syntax edit where `success_doc` is `None`.
+            // Stale-while-revalidate snapshot must still resolve `cur.` in O(1)!
+            let broken = r#"
+#let cfg = state("theme-cfg", (:))
+#let inspect() = context {
+  let cur = cfg.get()
+  let a = cur.accent
+  let broken = (
+}
+"#;
+            verse
+                .map_shadow(&path, typst::foundations::Bytes::from_string(broken))
+                .unwrap();
+            {
+                let snap2 = WorldComputeGraph::from_world(verse.snapshot());
+                assert!(snap2.snap.success_doc.is_none());
+                let ctx = analysis.enter(snap2);
+                let shared = ctx.shared_();
+                let src = shared.source_by_path(&path).unwrap();
+                let root = LinkedNode::new(src.root());
+                let off = src.text().find("cur.accent").unwrap();
+                let ty = shared
+                    .post_type_of_node(root.leaf_at_compat(off + 1).unwrap())
+                    .expect("stale IntrospectorFacts must survive broken syntax");
+                let desc = format!("{ty:?}");
+                assert!(
+                    desc.contains("accent") && desc.contains("radius"),
+                    "expected stale snapshot to retain accent & radius, got: {desc}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn introspector_extracts_metadata_query_and_show_metadata() {
+        let sources = r#"
+// path: main.typ
+#metadata((author: "Ada", year: 2026)) <meta-info>
+
+#show metadata: it => {
+  let a = it.value.author
+  [#a]
+}
+
+#context {
+  let m = query(<meta-info>).first().value
+  let y = m.year
+  [#y]
+}
+"#;
+        crate::tests::run_with_sources(sources, |verse, path| {
+            let analysis = Arc::new(Analysis::default());
+            let world = verse.snapshot();
+            let doc = typst::compile::<tinymist_std::typst::TypstPagedDocument>(&world)
+                .output
+                .expect("metadata test doc must compile");
+            let mut cs = tinymist_project::CompileSnapshot::from_world(world);
+            cs.success_doc = Some(tinymist_std::typst::TypstDocument::Paged(Arc::new(doc)));
+            let snap = WorldComputeGraph::new(cs);
+
+            let ctx = analysis.enter(snap);
+            let shared = ctx.shared_();
+            let src = shared.source_by_path(&path).unwrap();
+            let root = LinkedNode::new(src.root());
+
+            // 1. `query(<meta-info>).first().value` via local alias `m`
+            let m_off = src.text().find("m.year").unwrap();
+            let m_ty = shared
+                .post_type_of_node(root.leaf_at_compat(m_off + 1).unwrap())
+                .expect("must resolve query(<meta-info>).first().value");
+            let m_desc = format!("{m_ty:?}");
+            assert!(
+                m_desc.contains("author") && m_desc.contains("year"),
+                "expected metadata query witness (author, year), got: {m_desc}"
+            );
+
+            // 2. `#show metadata: it => { let a = it.value.author }`
+            let it_val_off = src.text().find("it.value.author").unwrap() + "it.".len();
+            let it_val_node = root
+                .leaf_at_compat(it_val_off + 1)
+                .unwrap()
+                .parent()
+                .unwrap()
+                .clone();
+            let it_val_ty = shared
+                .post_type_of_node(it_val_node)
+                .expect("must resolve it.value inside #show metadata");
+            let it_desc = format!("{it_val_ty:?}");
+            assert!(
+                it_desc.contains("author") && it_desc.contains("year"),
+                "expected #show metadata it.value witness (author, year), got: {it_desc}"
+            );
+        });
+    }
+
+    #[test]
+    fn syntax_only_static_labels_and_bib_fallback() {
+        let sources = r#"
+// path: refs.bib
+@article{einstein1905,
+  author = {Albert Einstein},
+  title = {On the Electrodynamics of Moving Bodies},
+  year = {1905}
+}
+-----
+// path: main.typ
+= Introduction <sec-intro>
+#bibliography("refs.bib")
+"#;
+        crate::tests::run_with_sources(sources, |verse, path| {
+            let analysis = Arc::new(Analysis::default());
+            let snap = WorldComputeGraph::from_world(verse.snapshot());
+            assert!(snap.snap.success_doc.is_none());
+            let ctx = analysis.enter(snap);
+            let shared = ctx.shared_();
+            let src = shared.source_by_path(&path).unwrap();
+
+            let (labels, split) = shared.static_labels_and_bib(src.id());
+            let doc_labels: Vec<String> = labels[..split]
+                .iter()
+                .map(|l| l.label.resolve().as_str().to_owned())
+                .collect();
+            let bib_labels: Vec<String> = labels[split..]
+                .iter()
+                .map(|l| l.label.resolve().as_str().to_owned())
+                .collect();
+
+            assert!(
+                doc_labels.iter().any(|l| l == "sec-intro"),
+                "expected AST fallback label sec-intro, got: {doc_labels:?}"
+            );
+            assert!(
+                bib_labels.iter().any(|l| l == "einstein1905"),
+                "expected static bib fallback einstein1905, got: {bib_labels:?}"
+            );
         });
     }
 }
