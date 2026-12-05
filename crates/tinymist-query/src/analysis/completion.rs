@@ -494,8 +494,10 @@ pub struct CompletionWorker<'a> {
     ctx: &'a mut LocalContext,
     /// The compiled document.
     document: Option<&'a TypstDocument>,
-    /// Whether the completion was explicitly requested.
+    /// Whether the completion was explicitly requested (legacy snippet flag).
     explicit: bool,
+    /// Whether the LSP client reported `CompletionTriggerKind::INVOKED`.
+    pub(crate) invoked_explicitly: bool,
     /// The trigger character.
     trigger_character: Option<char>,
     /// The set of cast completions seen so far.
@@ -519,6 +521,7 @@ impl<'a> CompletionWorker<'a> {
             document,
             trigger_character,
             explicit,
+            invoked_explicitly: explicit,
             incomplete: true,
             completions: vec![],
             seen_casts: HashSet::new(),

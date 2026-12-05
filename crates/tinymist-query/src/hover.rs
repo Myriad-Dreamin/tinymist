@@ -187,6 +187,11 @@ impl HoverWorker<'_> {
 
     /// Dynamic analysis results
     fn dynamic_analysis(&mut self) -> Option<()> {
+        if self.ctx.analysis.is_heavy_document()
+            && (!self.def.is_empty() || !self.docs.is_empty())
+        {
+            return None;
+        }
         let typst_tooltip = self.ctx.tooltip(&self.source, self.cursor)?;
         self.value.push(match typst_tooltip {
             Tooltip::Text(text) => text.to_string(),

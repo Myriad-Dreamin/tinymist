@@ -176,6 +176,57 @@ impl Analysis {
         }
     }
 
+    /// Heavy-document compilation threshold in microseconds (`15 ms`).
+    pub const HEAVY_DOC_THRESHOLD_US: u64 = 15_000;
+
+    /// Records a main compilation duration sample into the exponential moving
+    /// average (`alpha = 0.25`) used for cost-aware LSP trace gating.
+    pub fn record_compile_duration(&self, elapsed: std::time::Duration) {
+        let sample_us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+        let _ = self.caches.compile_ema_us.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |prev| {
+                if prev == 0 {
+                    Some(sample_us)
+                } else {
+                    Some((prev.saturating_mul(3).saturating_add(sample_us)) / 4)
+                }
+            },
+        );
+    }
+
+    /// Returns the smoothed main compilation duration in milliseconds.
+    pub fn compile_ema_ms(&self) -> f64 {
+        self.caches.compile_ema_us.load(Ordering::Relaxed) as f64 / 1000.0
+    }
+
+    /// Returns `true` when the active project's compilation EMA meets or
+    /// exceeds the heavy-document threshold (`>= 15 ms`), triggering
+    /// zero-sync-trace static-first LSP hot paths.
+    pub fn is_heavy_document(&self) -> bool {
+        self.caches.compile_ema_us.load(Ordering::Relaxed) >= Self::HEAVY_DOC_THRESHOLD_US
+    }
+
+    /// Updates the stale-while-revalidate `IntrospectorFacts` snapshot off the
+    /// LSP main thread whenever a background compilation produces a document.
+    pub fn update_introspector_facts(&self, world: &dyn World, doc: &TypstDocument) {
+        let doc_ptr = match doc {
+            TypstDocument::Paged(d) => Arc::as_ptr(d) as usize,
+            TypstDocument::Html(d) => Arc::as_ptr(d) as usize,
+        };
+        {
+            let guard = self.caches.introspector_facts.lock();
+            if let Some((cached_ptr, _)) = guard.as_ref()
+                && *cached_ptr == doc_ptr
+            {
+                return;
+            }
+        }
+        let extracted = Arc::new(extract_introspector_facts(world, doc));
+        *self.caches.introspector_facts.lock() = Some((doc_ptr, extracted));
+    }
+
     /// Clear all cached resources.
     pub fn clear_cache(&self) {
         self.caches.signatures.clear();
@@ -185,6 +236,7 @@ impl Analysis {
         self.caches.reverse_calls.lock().clear();
         self.caches.callee_witnesses.clear();
         *self.caches.introspector_facts.lock() = None;
+        self.caches.compile_ema_us.store(0, Ordering::Relaxed);
         self.caches.terms.clear();
         *self.local_packages.lock() = OnceLock::default();
         self.tokens_caches.lock().clear();
@@ -1300,6 +1352,12 @@ impl SharedContext {
             return def;
         }
 
+        // On heavy documents (`compile_ema_ms >= 15 ms`), avoid synchronous
+        // `typst::trace` when a static definition is already available.
+        if self.analysis.is_heavy_document() && def.is_some() {
+            return def;
+        }
+
         let def_ref = def.as_ref();
         let def_name = || Some(def_ref?.name().clone());
         let dyn_def = self
@@ -2081,6 +2139,8 @@ pub struct AnalysisGlobalCaches {
     /// Stale-while-revalidate runtime facts extracted once per compiled
     /// `TypstDocument::introspector()` (0 extra compiles, 0 comemo pollution).
     pub(crate) introspector_facts: Arc<Mutex<Option<(usize, Arc<IntrospectorFacts>)>>>,
+    /// Exponential moving average of main compilation duration in microseconds.
+    pub(crate) compile_ema_us: Arc<AtomicU64>,
 }
 
 /// A local (lsp request spanned) cache for all level of analysis results of a

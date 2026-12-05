@@ -2434,4 +2434,51 @@ entrypoint = "main.typ"
             );
         });
     }
+
+    #[test]
+    fn cost_aware_heavy_doc_skips_sync_trace_and_serves_static_and_introspector() {
+        let sources = r#"
+// path: main.typ
+#let render(cfg) = {
+  cfg.
+}
+#render((title: "Hi", badge: true))
+"#;
+        crate::tests::run_with_sources(sources, |verse, path| {
+            let analysis = Arc::new(Analysis::default());
+            assert!(!analysis.is_heavy_document());
+
+            // Simulate a heavy document whose main compile EMA is 45 ms (>= 15 ms).
+            analysis.record_compile_duration(std::time::Duration::from_millis(45));
+            assert!(analysis.is_heavy_document());
+            assert!(analysis.compile_ema_ms() >= 40.0);
+
+            let snap = WorldComputeGraph::from_world(verse.snapshot());
+            let mut ctx = analysis.enter(snap);
+            let src = ctx.source_by_path(&path).unwrap();
+            let dot_off = src.text().find("cfg.").unwrap() + "cfg.".len();
+            let pos = ctx.to_lsp_pos(dot_off, &src);
+
+            let req = crate::CompletionRequest {
+                path: path.clone(),
+                position: pos,
+                explicit: false,
+                trigger_character: Some('.'),
+            };
+            let res = crate::SemanticRequest::request(req, &mut ctx)
+                .expect("heavy-doc completion must succeed");
+            let labels: Vec<String> = res.items.iter().map(|i| i.label.to_string()).collect();
+            assert!(
+                labels.iter().any(|l| l == "title") && labels.iter().any(|l| l == "badge"),
+                "expected heavy-doc static+Layer2 completion to yield title & badge, got: {labels:?}"
+            );
+
+            // Verify 0 synchronous `analyze_expr` calls were recorded on analysis stats!
+            let stats = analysis.report_query_stats();
+            assert!(
+                !stats.contains("analyze_expr"),
+                "heavy doc active typing must trigger 0 synchronous analyze_expr calls, got: {stats}"
+            );
+        });
+    }
 }

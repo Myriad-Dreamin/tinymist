@@ -72,6 +72,9 @@ pub struct QueryScipArgs {
     /// The output path for structured SCIP index statistics.
     #[clap(long, hide(true))]
     pub index_summary_output: Option<String>,
+    /// Run SCIP indexing in syntax-only mode (disabling runtime `typst::trace`).
+    #[clap(long)]
+    pub syntax_only: bool,
 }
 
 #[derive(Debug, Clone, clap::Parser)]
@@ -190,6 +193,11 @@ pub fn query_main(mut cmds: QueryCommands) -> Result<()> {
             write_output(Path::new(&args.output), res, "failed to write lsif output")?;
         }
         QueryCommands::Scip(args) => {
+            let env_syntax_only = std::env::var("TINYMIST_SYNTAX_ONLY")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            if args.syntax_only || env_syntax_only {
+                typst_shim::SYNTAX_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             let (bytes, summary) = snap.run_within_package(&info, |a| {
                 let docs = tinymist_query::docs::package_docs(a, &info)
                     .map_err(map_string_err("failed to generate docs"))?;

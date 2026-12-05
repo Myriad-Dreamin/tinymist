@@ -689,6 +689,14 @@ impl CompileHandler<LspCompilerFeat, ProjectInsStateExt> for CompileHandlerImpl 
             *n_rev = revision;
         }
 
+        match &rep.status {
+            tinymist_project::CompileStatusEnum::CompileSuccess(res)
+            | tinymist_project::CompileStatusEnum::CompileError(res) => {
+                self.analysis.record_compile_duration(res.elapsed);
+            }
+            _ => {}
+        }
+
         if matches!(rep.status, tinymist_project::CompileStatusEnum::Suspend) {
             let dv = ProjVersion {
                 id: rep.id.clone(),
@@ -727,6 +735,10 @@ impl CompileHandler<LspCompilerFeat, ProjectInsStateExt> for CompileHandlerImpl 
     }
 
     fn notify_compile(&self, art: &LspCompiledArtifact) {
+        if let Some(doc) = &art.doc {
+            self.analysis.update_introspector_facts(art.world(), doc);
+        }
+
         // NOTE: we have to inform the main thread about the compilation. If such
         // interrupt is not sent, the main thread will be stalled forever.
         self.client.interrupt(LspInterrupt::Compiled(art.clone()));

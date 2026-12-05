@@ -80,6 +80,7 @@ impl SemanticRequest for CompletionRequest {
 
         let mut worker =
             CompletionWorker::new(ctx, document.as_ref(), explicit, self.trigger_character)?;
+        worker.invoked_explicitly = self.explicit;
         worker.work(&mut cursor)?;
 
         // todo: define it well, we were needing it because we wanted to do interactive

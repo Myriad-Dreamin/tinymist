@@ -7,9 +7,92 @@ use crate::analysis::completion::typst_specific::ValueCompletionInfo;
 use super::*;
 impl CompletionPair<'_, '_, '_> {
     /// Add completions for all dot targets on a node.
+    ///
+    /// Runs Layer 1 + Layer 2 Concrete Witness + `IntrospectorFacts` static
+    /// completions first (`< 10 ms`, 0 sync `typst::trace`), then applies
+    /// cost-aware & trigger-aware dynamic union-merge when needed:
+    /// - `syntaxOnly`: never invokes synchronous `typst::trace`.
+    /// - Heavy docs (`compile_ema_ms >= 15 ms`) during active typing
+    ///   (`trigger_character.is_some()` or non-invoked): 0 sync `typst::trace`.
+    /// - Light docs (`compile_ema_ms < 15 ms`) or explicit `Ctrl+Space` when
+    ///   the static type is still open/bare-dict: union-merges dynamic
+    ///   completions deduplicated by label without shadowing static results.
     pub fn doc_access_completions(&mut self, target: &LinkedNode) -> Option<()> {
-        self.value_dot_access_completions(target)
-            .or_else(|| self.type_dot_access_completions(target))
+        let before_len = self.worker.completions.len();
+        let is_syntax_only = typst_shim::is_syntax_only();
+        let is_heavy = self.worker.ctx.analysis.is_heavy_document();
+        let is_active_typing =
+            self.worker.trigger_character.is_some() || !self.worker.invoked_explicitly;
+
+        if is_syntax_only || is_heavy {
+            // Heavy docs & syntaxOnly: static-first (Layer 1 + Layer 2 Concrete
+            // Witness + IntrospectorFacts) in < 10 ms with 0 sync typst::trace
+            // during active typing.
+            let static_ty = self.type_dot_access_completions_with_ty(target);
+            let static_end = self.worker.completions.len();
+            let had_static = static_ty.is_some() || static_end > before_len;
+
+            let is_open_static = match &static_ty {
+                None | Some(Ty::Any | Ty::Select(_)) => true,
+                Some(Ty::Builtin(BuiltinTy::Type(t)))
+                    if *t == typst::foundations::Type::of::<typst::foundations::Dict>() =>
+                {
+                    true
+                }
+                _ => static_end == before_len,
+            };
+
+            let mut had_dynamic = false;
+            if !is_syntax_only && !is_active_typing && is_open_static {
+                let mut existing_labels: HashSet<EcoString> = self.worker.completions
+                    [before_len..static_end]
+                    .iter()
+                    .map(|item| item.label.clone())
+                    .collect();
+                if self.value_dot_access_completions(target).is_some() {
+                    had_dynamic = true;
+                    dedup_appended_completions(
+                        &mut self.worker.completions,
+                        static_end,
+                        &mut existing_labels,
+                    );
+                }
+            }
+
+            return (had_static || had_dynamic).then_some(());
+        }
+
+        // Light documents (`compile_ema_ms < 15 ms`): run runtime value
+        // completions first (preserving Styles, element scopes, and symbol
+        // variants), then union-merge static Layer 1 + Layer 2 + Introspector
+        // completions without duplicating labels (never mutually excluding).
+        let had_dynamic = self.value_dot_access_completions(target).is_some();
+        let dyn_end = self.worker.completions.len();
+
+        let had_static = if !had_dynamic {
+            self.type_dot_access_completions_with_ty(target).is_some()
+                || self.worker.completions.len() > dyn_end
+        } else if !matches!(self.dot_access_mode(target), InterpretMode::Math) {
+            // Union-merge any extra static-only fields/witnesses (e.g. unreached
+            // branches or Layer 2 concrete witnesses) when the runtime value did
+            // not already resolve a closed non-dict builtin/module/symbol.
+            let mut existing_labels: HashSet<EcoString> = self.worker.completions
+                [before_len..dyn_end]
+                .iter()
+                .map(|item| item.label.clone())
+                .collect();
+            let static_ty = self.type_dot_access_completions_with_ty(target);
+            dedup_appended_completions(
+                &mut self.worker.completions,
+                dyn_end,
+                &mut existing_labels,
+            );
+            static_ty.is_some() || self.worker.completions.len() > dyn_end
+        } else {
+            false
+        };
+
+        (had_dynamic || had_static).then_some(())
     }
 
     /// Dot-access can sit inside a math equation while still targeting a code
@@ -26,8 +109,10 @@ impl CompletionPair<'_, '_, '_> {
         mode
     }
 
-    /// Add completions for all fields on a type.
-    fn type_dot_access_completions(&mut self, target: &LinkedNode) -> Option<()> {
+    /// Add completions for all fields on a type, returning the resolved static
+    /// type (if non-`Any`) so the caller can decide whether dynamic union-merge
+    /// is needed.
+    fn type_dot_access_completions_with_ty(&mut self, target: &LinkedNode) -> Option<Ty> {
         let mode = self.dot_access_mode(target);
         let valid_field_access_syntax =
             !matches!(mode, InterpretMode::Math) || is_valid_math_field_access(target);
@@ -38,8 +123,7 @@ impl CompletionPair<'_, '_, '_> {
             return None;
         }
 
-        self.type_field_access_completions(target, valid_field_access_syntax, valid_postfix_target);
-        Some(())
+        self.type_field_access_completions(target, valid_field_access_syntax, valid_postfix_target)
     }
 
     /// Add completions for all fields on a type.
@@ -48,7 +132,7 @@ impl CompletionPair<'_, '_, '_> {
         target: &LinkedNode,
         valid_field_access_syntax: bool,
         valid_postfix_target: bool,
-    ) -> Option<()> {
+    ) -> Option<Ty> {
         let ty = self
             .worker
             .ctx
@@ -84,10 +168,10 @@ impl CompletionPair<'_, '_, '_> {
         }
 
         if valid_postfix_target {
-            self.postfix_completions(target, ty);
+            self.postfix_completions(target, ty.clone());
         }
 
-        Some(())
+        Some(ty)
     }
 
     /// Add completions for all fields on a value.
@@ -252,4 +336,19 @@ fn is_valid_math_postfix(target: &SyntaxNode) -> bool {
     }
 
     true
+}
+
+fn dedup_appended_completions(
+    completions: &mut Vec<LspCompletion>,
+    start: usize,
+    existing_labels: &mut HashSet<EcoString>,
+) {
+    let mut idx = start;
+    while idx < completions.len() {
+        if !existing_labels.insert(completions[idx].label.clone()) {
+            completions.remove(idx);
+        } else {
+            idx += 1;
+        }
+    }
 }

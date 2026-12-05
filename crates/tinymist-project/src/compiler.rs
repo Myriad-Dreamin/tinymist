@@ -180,7 +180,7 @@ pub struct CompileStatusResult {
     /// The number of errors or warnings occur.
     diag: u32,
     /// Used time
-    elapsed: tinymist_std::time::Duration,
+    pub elapsed: tinymist_std::time::Duration,
 }
 
 impl CompileReport {
