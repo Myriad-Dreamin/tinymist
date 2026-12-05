@@ -701,6 +701,19 @@ impl TypeChecker<'_> {
                     self.constrain_ml(lhs, arm);
                 }
             }
+        } else if compatible.len() > 1
+            && matches!(lhs, Ty::Array(_) | Ty::Tuple(_))
+            && compatible
+                .iter()
+                .all(|arm| Self::concrete_tag(arm) == Some(TypstTag::Array))
+        {
+            // For array/tuple literals constrained against e.g. `Type(array) | Array<F>`,
+            // constrain against the structured array/tuple arm(s).
+            for arm in compatible {
+                if matches!(arm, Ty::Array(_) | Ty::Tuple(_)) {
+                    self.constrain_ml(lhs, arm);
+                }
+            }
         }
     }
 
@@ -2139,6 +2152,102 @@ mod tests {
                         && desc.contains("shared-state"),
                     "expected cross-file user-ctx to receive all ctx fields, got: {desc}"
                 );
+            });
+        });
+    }
+
+    #[test]
+    fn nested_get_ctx_propagates_ctx_through_callback_return() {
+        let source = r#"
+/// path: process.typ
+#let element(ctx, element-func, compute-bounds: true) = {
+  let element
+  (ctx, ..element,) = element-func(ctx)
+  (ctx: ctx, drawables: ())
+}
+
+/// - body (array): Elements to draw.
+#let many(ctx, body, compute-bounds: true) = {
+  let drawables = ()
+  for el in body {
+    let r = element(ctx, el, compute-bounds: compute-bounds)
+    ctx = r.ctx
+  }
+  (ctx: ctx, drawables: drawables)
+}
+
+-----
+/// path: canvas.typ
+#import "process.typ"
+
+/// - body (none, array): Elements to draw.
+#let canvas(length: 1cm, debug: false, body) = context {
+  let ctx = (
+    version: "0.5.2",
+    length: length,
+    debug: debug,
+    prev: (pt: (0.0, 0.0, 0.0)),
+    marks: (marks: (:), mnemonics: (:)),
+    shared-state: (:),
+  )
+  let (ctx, drawables) = process.many(ctx, body)
+  []
+}
+
+-----
+/// path: grouping.typ
+#import "process.typ"
+
+#let get-ctx(callback) = {
+  assert(type(callback) == function)
+  (ctx => {
+    let body = callback(ctx)
+    if body != none {
+      let (ctx, drawables) = process.many(ctx, body, compute-bounds: false)
+      return (ctx: ctx, drawables: drawables)
+    }
+    return (ctx: ctx)
+  },)
+}
+
+-----
+#import "canvas.typ": canvas
+#import "grouping.typ": get-ctx
+
+#let line(a, b) = ((ctx => (ctx: ctx, drawables: ())),)
+
+#let my-diagram() = canvas({
+  get-ctx(ctx1 => {
+    line((0, 0), (1, 1))
+    get-ctx(ctx2 => {
+      ctx2.version
+    })
+  })
+})
+"#;
+
+        crate::tests::run_with_sources(source, |verse, path| {
+            crate::tests::run_with_ctx(verse, path, &|ctx, path| {
+                let src = ctx.source_by_path(&path).unwrap();
+                let info = ctx.type_check(&src);
+                for param_name in ["ctx1", "ctx2"] {
+                    let var = info
+                        .vars
+                        .values()
+                        .find(|v| v.name().as_ref() == param_name)
+                        .unwrap_or_else(|| panic!("{param_name} param must exist"));
+                    let simplified = info.simplify(var.as_type(), false);
+                    let desc = format!("{simplified:?}");
+                    assert!(
+                        desc.contains("version")
+                            && desc.contains("length")
+                            && desc.contains("debug")
+                            && desc.contains("prev")
+                            && desc.contains("marks")
+                            && desc.contains("shared-state"),
+                        "expected nested {param_name} to receive all ctx fields, got: {desc}"
+                    );
+                }
             });
         });
     }

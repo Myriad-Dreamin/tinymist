@@ -718,7 +718,7 @@ impl TypeChecker<'_> {
                 let ret = Ty::Var(self.fresh_var("ret", self.solver.current_level));
                 let call_sig = Ty::Func(args.as_ref().clone().with_body(ret.clone()).into());
                 self.constrain(&callee, &call_sig);
-                if !matched_any {
+                if !matched_any || resultant.is_empty() {
                     resultant.push(ret);
                 }
             }

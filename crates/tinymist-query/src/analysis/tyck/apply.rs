@@ -17,7 +17,9 @@ pub struct ApplyTypeChecker<'a, 'b> {
 
 impl ApplyChecker for ApplyTypeChecker<'_, '_> {
     fn apply(&mut self, sig: Sig, args: &Interned<ArgsTy>, pol: bool) {
-        self.matched_any = true;
+        if !matches!(sig, Sig::TypeCons { val, .. } if val.constructor().is_err()) {
+            self.matched_any = true;
+        }
         let (sig, is_partialize) = match sig {
             Sig::Partialize(sig) => (*sig, true),
             sig => (sig, false),
