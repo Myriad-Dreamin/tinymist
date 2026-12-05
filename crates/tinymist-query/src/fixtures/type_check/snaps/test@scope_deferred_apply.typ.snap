@@ -1,5 +1,6 @@
 ---
 source: crates/tinymist-query/src/analysis.rs
+assertion_line: 381
 expression: result
 input_file: crates/tinymist-query/src/fixtures/type_check/scope_deferred_apply.typ
 ---
@@ -12,30 +13,30 @@ input_file: crates/tinymist-query/src/fixtures/type_check/scope_deferred_apply.t
 "y" = Type(str)
 "k" = () => {}
 "fill" = (@d) => @d
-"d" = {}
+"d" = ( ⪰ {} | {"x": 1})
 "entry" = {}
 "m" = () => {}
 "complete" = (@key, @definitions) => @definitions
 "key" = Type(str)
-"definitions" = {}
+"definitions" = ( ⪰ {} | {"short": Type(str)})
 "entry" = {}
 "n" = () => {}
 "complete" = (@key, @definitions) => @definitions
 "key" = Type(str)
-"definitions" = {}
+"definitions" = ( ⪰ {} | {"short": Type(str), "short-pl": Undef})
 "entry" = {}
 "top-complete" = (@key, @definitions) => @definitions
 "key" = Any
-"definitions" = Any
+"definitions" = {"long-pl": Undef, "short": Any, "short-pl": Undef}
 "p" = (@definitions) => {}
 "definitions" = Any
 "entry" = {}
 "q" = (@definitions) => {}
 "definitions" = Any
 "entry" = {}
-"r" = (@definitions) => {}
+"r" = (@definitions) => {"long": Type(str)}
 "definitions" = ( ⪰ Type(array) | Type(dictionary) | Type(str))
-"entry" = {}
+"entry" = {"long": Type(str)}
 "n_defs" = ( ⪰ Type(int) | 0)
 "key" = Any
 "def" = Any

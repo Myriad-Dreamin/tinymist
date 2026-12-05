@@ -831,28 +831,79 @@ impl TypeChecker<'_> {
         let Expr::Select(select) = callee else {
             return;
         };
-        if select.key.name().as_ref() != "push" {
-            return;
-        }
-
+        let method = select.key.name();
         let Ty::Args(args) = args else {
             return;
         };
-        if args.positional_params().len() != 1
-            || args.named_params().len() != 0
-            || args.rest_param().is_some()
-        {
+        if args.named_params().len() != 0 || args.rest_param().is_some() {
             return;
         }
 
-        let Some(elem) = args.pos(0).cloned() else {
-            return;
-        };
-        let receiver = self.check(&select.lhs);
-        self.summarize_array_push(receiver, elem);
+        match method.as_ref() {
+            "push" if args.positional_params().len() == 1 => {
+                let Some(elem) = args.pos(0).cloned() else {
+                    return;
+                };
+                let receiver = self.check(&select.lhs);
+                self.summarize_array_push(receiver, elem);
+            }
+            "insert" if args.positional_params().len() == 2 => {
+                let (Some(key_ty), Some(val_ty)) = (args.pos(0).cloned(), args.pos(1).cloned())
+                else {
+                    return;
+                };
+                let key_ty = self.shallow_lower_bound(key_ty);
+                let Ty::Value(ins_ty) = key_ty else {
+                    return;
+                };
+                let Value::Str(key_str) = &ins_ty.val else {
+                    return;
+                };
+                let key_ref: StrRef = key_str.as_str().into();
+                let receiver = self.check(&select.lhs);
+                self.summarize_dict_insert(receiver, key_ref, val_ty);
+            }
+            _ => {}
+        }
     }
 
-    fn extract_callee_func_decl(callee: &Ty) -> Option<DeclExpr> {
+    fn summarize_dict_insert(&mut self, receiver: Ty, key: StrRef, val: Ty) {
+        let Ty::Var(var) = receiver else {
+            return;
+        };
+        if self.readonly_vars.contains(&var.def) {
+            return;
+        }
+        let val = self.shallow_lower_bound(val);
+        let Some(bounds) = self.info.vars.get_mut(&var.def) else {
+            return;
+        };
+
+        let mut bounds = bounds.bounds.bounds().write();
+        let added = RecordTy::new(vec![(key, val)]);
+        let mut merged_any = false;
+        let mut next_lbs = Vec::with_capacity(bounds.lbs.size() + 1);
+        for lb in bounds.lbs.iter() {
+            match lb {
+                Ty::Dict(dict) => {
+                    next_lbs.push(Ty::Dict(dict.merge_override(&added)));
+                    merged_any = true;
+                }
+                Ty::WithRecord(ext) => {
+                    let merged = ext.fields.merge_override(&added);
+                    next_lbs.push(Ty::WithRecord(RecordExtTy::new(ext.base.clone(), merged)));
+                    merged_any = true;
+                }
+                other => next_lbs.push(other.clone()),
+            }
+        }
+        if !merged_any {
+            next_lbs.push(Ty::Dict(added));
+        }
+        bounds.lbs = next_lbs.into_iter().collect();
+    }
+
+    pub(super) fn extract_callee_func_decl(callee: &Ty) -> Option<DeclExpr> {
         match callee {
             Ty::Var(v) if matches!(v.def.as_ref(), Decl::Func(..)) => Some(v.def.clone()),
             Ty::Union(items) => items.iter().find_map(Self::extract_callee_func_decl),
@@ -1068,11 +1119,35 @@ impl TypeChecker<'_> {
     }
 
     fn check_show(&mut self, show: &Interned<ShowExpr>) -> Ty {
-        let selector = show.selector.as_ref().map(|sel| self.check(sel));
+        let selector = show.selector.as_ref().map(|sel| {
+            let checked = self.check(sel);
+            if Self::content_by_selector(checked.clone()).is_none()
+                && let Some(where_base) = Self::extract_where_selector_base(sel)
+            {
+                return self.check(where_base);
+            }
+            checked
+        });
         let transform = self.check(&show.edit);
 
         self.constraint_show(selector, transform);
         Ty::Builtin(BuiltinTy::None)
+    }
+
+    /// Extracts `elem` from `elem.where(...)` selectors so `#show heading.where(level: 1): it =>`
+    /// preserves `Content(Some(HeadingElem))` for `it`.
+    fn extract_where_selector_base(expr: &Expr) -> Option<&Expr> {
+        let Expr::Apply(apply) = expr else {
+            return None;
+        };
+        let Expr::Select(sel) = &apply.callee else {
+            return None;
+        };
+        if sel.key.name().as_ref() == "where" {
+            Some(&sel.lhs)
+        } else {
+            None
+        }
     }
 
     fn constraint_show(&mut self, selector: Option<Ty>, transform: Ty) -> Option<()> {
@@ -1083,6 +1158,16 @@ impl TypeChecker<'_> {
             None => Ty::Builtin(BuiltinTy::Content(None)),
         };
 
+        if self.scope_oracle.is_some()
+            && let Ty::With(with) = &transform
+            && let Some(fn_decl) = Self::extract_callee_func_decl(&with.sig)
+        {
+            let entry = self.outgoing_calls.entry(fn_decl).or_default();
+            if entry.len() < super::scope::MAX_OUTGOING_CALLS_PER_CALLEE {
+                entry.push(with.with.clone());
+            }
+        }
+
         let show_fact = Ty::Func(SigTy::unary(selected, Ty::Any));
         crate::log_debug_ct!("check show_fact type {show_fact:?} value: {transform:?}");
         self.constrain(&transform, &show_fact);
@@ -1090,7 +1175,7 @@ impl TypeChecker<'_> {
         Some(())
     }
 
-    fn content_by_selector(selector: Ty) -> Option<Ty> {
+    pub(super) fn content_by_selector(selector: Ty) -> Option<Ty> {
         #[inline(always)]
         fn text_type() -> Ty {
             Ty::Builtin(BuiltinTy::Content(Some(

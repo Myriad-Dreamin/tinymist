@@ -1705,6 +1705,68 @@ mod tests {
     }
 
     #[test]
+    fn static_show_where_layout_measure_query_and_dict_insert_infer_types() {
+        let src = r#"
+#show heading.where(level: 1): it => {
+  let b = it.body
+  b
+}
+#let lay() = layout(size => {
+  let w = size.width
+  w
+})
+#let meas() = measure([hi]).width
+#let qh() = query(heading)
+#let build() = {
+  let d = (a: 1)
+  d.insert("b", "ok")
+  d
+}
+"#;
+        crate::tests::run_with_sources(src, |verse, path| {
+            let analysis = Arc::new(Analysis::default());
+            let g = WorldComputeGraph::from_world(verse.snapshot());
+            let ctx = analysis.enter_(g, analysis.lock_revision(None));
+            let s = ctx.source_by_path(&path).unwrap();
+            let info = ctx.shared_().type_check(&s);
+
+            let find_ty = |name: &str| {
+                let v = info
+                    .vars
+                    .values()
+                    .find(|v| v.name().as_ref() == name)
+                    .unwrap_or_else(|| panic!("missing var {name}"));
+                format!("{:?}", info.simplify(v.as_type(), true))
+            };
+            let meas = find_ty("meas");
+            assert!(
+                meas.contains("length"),
+                "expected length from measure().width, got {meas}"
+            );
+            let qh = find_ty("qh");
+            assert!(
+                qh.contains("Array<") && qh.contains("heading"),
+                "expected Array<heading> from query(heading), got {qh}"
+            );
+            let build = find_ty("build");
+            assert!(
+                build.contains("\"a\"") && build.contains("\"b\""),
+                "expected dict keys a and b, got {build}"
+            );
+            let w = find_ty("w");
+            assert!(
+                w.contains("length"),
+                "expected length from layout(size => size.width), got {w}"
+            );
+            let it = find_ty("it");
+            assert!(
+                it.contains("heading"),
+                "expected heading content in show heading.where(...), got {it}"
+            );
+        });
+    }
+
+    #[test]
     fn mutually_recursive_cycle_hits_early_cutoff_across_revisions() {
         let sources = r#"
 // path: cycle.typ

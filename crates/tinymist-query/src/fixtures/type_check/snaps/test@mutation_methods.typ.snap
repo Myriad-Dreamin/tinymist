@@ -1,25 +1,26 @@
 ---
 source: crates/tinymist-query/src/analysis.rs
+assertion_line: 381
 expression: result
 input_file: crates/tinymist-query/src/fixtures/type_check/mutation_methods.typ
 ---
 "array-push" = () => None
 "a" = Array<1>
 "dict-insert" = () => Any
-"d" = {}
+"d" = {"x": 1}
 "push-loop" = () => Array<Any>
 "a" = Array<Any>
 "i" = Any
 "push-dict-loop" = () => Type(array)
-"guides" = Array<{"kind": "x"}>
+"guides" = Array<{"kind": "x", "width": 1}>
 "grp" = {"members": (1, )}
-"g" = {"kind": "x"}
+"g" = {"kind": "x", "width": 1}
 "" = (@g) => @v"g".kind
 "g" = Any
 "push-dict-loop-if" = () => Type(array)
-"guides" = Array<IfTy { cond: true, then: {"kind": "swatch", "levels": Type(array)}, else_: {"kind": "other"} }>
+"guides" = Array<({"width": 1} | IfTy { cond: true, then: {"kind": "swatch", "levels": Type(array)}, else_: {"kind": "other"} })>
 "first" = true
-"g" = IfTy { cond: true, then: {"kind": "swatch", "levels": Type(array)}, else_: {"kind": "other"} }
+"g" = ( ⪰ {"width": 1} | IfTy { cond: true, then: {"kind": "swatch", "levels": Type(array)}, else_: {"kind": "other"} })
 "levels" = Type(array)
 "" = (@g) => @v"g".kind
 "g" = Any

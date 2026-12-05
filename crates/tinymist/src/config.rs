@@ -249,11 +249,10 @@ impl Config {
         if let Some(locale) = config.const_config.locale.as_ref() {
             tinymist_l10n::set_locale(locale);
         }
-        config.configure_syntax_only();
-
         let err = params
             .initialization_options
             .and_then(|init| config.update(&init).map_err(invalid_params).err());
+        config.configure_syntax_only();
 
         (config, err)
     }

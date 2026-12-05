@@ -29,42 +29,64 @@ impl CompletionPair<'_, '_, '_> {
     /// Add completions for all fields on a type.
     fn type_dot_access_completions(&mut self, target: &LinkedNode) -> Option<()> {
         let mode = self.dot_access_mode(target);
+        let valid_field_access_syntax =
+            !matches!(mode, InterpretMode::Math) || is_valid_math_field_access(target);
+        let valid_postfix_target =
+            !matches!(mode, InterpretMode::Math) || is_valid_math_postfix(target);
 
-        if matches!(mode, InterpretMode::Math) {
+        if !valid_field_access_syntax && !valid_postfix_target {
             return None;
         }
 
-        self.type_field_access_completions(target);
+        self.type_field_access_completions(target, valid_field_access_syntax, valid_postfix_target);
         Some(())
     }
 
     /// Add completions for all fields on a type.
-    fn type_field_access_completions(&mut self, target: &LinkedNode) -> Option<()> {
+    fn type_field_access_completions(
+        &mut self,
+        target: &LinkedNode,
+        valid_field_access_syntax: bool,
+        valid_postfix_target: bool,
+    ) -> Option<()> {
         let ty = self
             .worker
             .ctx
             .post_type_of_node(target.clone())
-            .filter(|ty| !matches!(ty, Ty::Any));
+            .filter(|ty| !matches!(ty, Ty::Any))?;
         crate::log_debug_ct!("type_field_access_completions_on: {target:?} -> {ty:?}");
-        let mut defines = Defines {
-            types: self
-                .worker
-                .ctx
-                .shared_()
-                .type_check_scope_at(&self.cursor.source, target.span()),
-            defines: Default::default(),
-            docs: Default::default(),
-        };
-        ty?.iface_surface(
-            true,
-            &mut CompletionScopeChecker {
-                check_kind: ScopeCheckKind::FieldAccess,
-                defines: &mut defines,
-                ctx: self.worker.ctx,
-            },
-        );
 
-        self.def_completions(defines, true);
+        if valid_field_access_syntax {
+            let mut defines = Defines {
+                types: self
+                    .worker
+                    .ctx
+                    .shared_()
+                    .type_check_scope_at(&self.cursor.source, target.span()),
+                defines: Default::default(),
+                docs: Default::default(),
+            };
+            ty.iface_surface(
+                true,
+                &mut CompletionScopeChecker {
+                    check_kind: ScopeCheckKind::FieldAccess,
+                    defines: &mut defines,
+                    ctx: self.worker.ctx,
+                },
+            );
+            self.def_completions(defines, true);
+
+            if let Ty::Value(ins_ty) = &ty
+                && let Value::Symbol(symbol) = &ins_ty.val
+            {
+                self.symbol_var_completions(symbol, None);
+            }
+        }
+
+        if valid_postfix_target {
+            self.postfix_completions(target, ty);
+        }
+
         Some(())
     }
 

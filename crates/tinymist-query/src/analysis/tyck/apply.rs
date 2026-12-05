@@ -163,6 +163,45 @@ impl ApplyChecker for ApplyTypeChecker<'_, '_> {
                     self.resultant.push(res);
                 }
             }
+            Sig::Value { val, .. } if !is_partialize => {
+                if let Some(name) = val.name() {
+                    let size_dict = || {
+                        let len_ty = Ty::Builtin(BuiltinTy::Type(typst::foundations::Type::of::<
+                            typst::layout::Length,
+                        >()));
+                        Ty::Dict(RecordTy::new(vec![
+                            ("width".into(), len_ty.clone()),
+                            ("height".into(), len_ty),
+                        ]))
+                    };
+                    match name {
+                        "layout" => {
+                            if let Some(cb) = args.pos(0) {
+                                let cb_sig = Ty::Func(SigTy::unary(size_dict(), Ty::Any));
+                                self.base.constrain(cb, &cb_sig);
+                            }
+                            self.resultant.push(Ty::Builtin(BuiltinTy::Content(None)));
+                        }
+                        "measure" => {
+                            self.resultant.push(size_dict());
+                        }
+                        "query" => {
+                            if let Some(sel) = args.pos(0) {
+                                let resolved = self.base.shallow_lower_bound(sel.clone());
+                                if let Some(elem_ty) = TypeChecker::content_by_selector(resolved) {
+                                    self.resultant.push(Ty::Array(elem_ty.into()));
+                                }
+                            }
+                        }
+                        "here" => {
+                            self.resultant.push(Ty::Builtin(BuiltinTy::Type(
+                                typst::foundations::Type::of::<typst::introspection::Location>(),
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
 
@@ -180,6 +219,15 @@ impl ApplyChecker for ApplyTypeChecker<'_, '_> {
         if is_partialize {
             crate::log_debug_ct!("Partialize location {sig:?} a.k.a {callee:?}");
             if let Some(Ty::Select(call_raw_for_with)) = self.call_raw_for_with.take() {
+                if self.base.scope_oracle.is_some()
+                    && let Some(fn_decl) =
+                        TypeChecker::extract_callee_func_decl(&call_raw_for_with.ty)
+                {
+                    let entry = self.base.outgoing_calls.entry(fn_decl).or_default();
+                    if entry.len() < super::scope::MAX_OUTGOING_CALLS_PER_CALLEE {
+                        entry.push(args.clone());
+                    }
+                }
                 self.resultant.push(Ty::With(SigWithTy::new(
                     call_raw_for_with.ty.clone(),
                     args.clone(),
