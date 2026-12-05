@@ -57,6 +57,8 @@ struct TypeDescriber {
     value: bool,
     /// The cache to describe types.
     described: HashMap<u128, EcoString>,
+    /// Visited interned DAG node pointers for the current `describe_root` call.
+    visited: FxHashSet<usize>,
     /// The results of the description.
     results: HashSet<EcoString>,
     /// The functions to describe.
@@ -72,7 +74,9 @@ impl TypeDescriber {
             return Some(t.clone());
         }
 
+        let saved_visited = std::mem::take(&mut self.visited);
         let res = self.describe(ty);
+        self.visited = saved_visited;
         if !res.is_empty() {
             return Some(res);
         }
@@ -150,13 +154,27 @@ impl TypeDescriber {
     }
 
     /// Describes the given type.
+    fn visit_ptr<T: crate::adt::interner::Internable>(&mut self, node: &Interned<T>) -> bool {
+        const MAX_DESCRIBE_NODES: usize = 2048;
+        if self.visited.len() >= MAX_DESCRIBE_NODES {
+            return false;
+        }
+        let ptr = node.as_ref() as *const T as usize;
+        self.visited.insert(ptr)
+    }
+
     fn describe(&mut self, ty: &Ty) -> EcoString {
         match ty {
             Ty::Var(..) => {}
             Ty::Union(types) => {
-                self.describe_iter(types);
+                if self.visit_ptr(types) {
+                    self.describe_iter(types);
+                }
             }
             Ty::Inter(items) => {
+                if !self.visit_ptr(items) {
+                    return EcoString::new();
+                }
                 let norm = super::dnf::normalize_boolean(ty);
                 if norm != *ty {
                     return self.describe(&norm);
@@ -180,8 +198,10 @@ impl TypeDescriber {
                 return "any".into();
             }
             Ty::Let(bounds) => {
-                self.describe_iter(&bounds.lbs);
-                self.describe_iter(&bounds.ubs);
+                if self.visit_ptr(bounds) {
+                    self.describe_iter(&bounds.lbs);
+                    self.describe_iter(&bounds.ubs);
+                }
             }
             Ty::Func(func) => {
                 self.functions.push(func.clone());
@@ -254,6 +274,9 @@ impl TypeDescriber {
                 return "pattern".into();
             }
             Ty::If(if_ty) => {
+                if !self.visit_ptr(if_ty) {
+                    return EcoString::new();
+                }
                 let t = self.describe(&if_ty.then);
                 if !t.is_empty() {
                     self.results.insert(t);
