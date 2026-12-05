@@ -26,7 +26,7 @@ const SCHEME_NODE_BUDGET: usize = 4096;
 const MAX_SCHEME_VARS: usize = 32;
 
 /// A quantified type variable inside a compact [`PolyScheme`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SchemeVar {
     /// Human-readable variable name (for hover/diagnostics).
     pub name: Interned<str>,
@@ -45,7 +45,7 @@ pub struct SchemeVar {
 
 /// A compact, self-contained polymorphic type scheme exported across files
 /// (`forall vars . body`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PolyScheme {
     /// Surviving quantified variables (typically bipolar variables or
     /// hint-bearing parameter slots).
@@ -74,6 +74,12 @@ impl PolyScheme {
     /// Returns true if `def` is a canonical scheme-quantified variable.
     pub fn is_scheme_var(def: &DeclExpr) -> bool {
         matches!(def.as_ref(), Decl::Generated(_))
+    }
+
+    /// Computes a span-free 128-bit structural fingerprint of this scheme for
+    /// incremental early-cutoff comparisons.
+    pub fn fingerprint(&self) -> u128 {
+        super::scope::fingerprint_scheme(self)
     }
 }
 
@@ -935,6 +941,8 @@ impl<'a> SchemeBuilder<'a> {
                 }
             }
 
+            lbs.sort();
+            ubs.sort();
             self.scheme_vars[cursor].lbs = lbs;
             self.scheme_vars[cursor].ubs = ubs;
             cursor += 1;

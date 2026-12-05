@@ -12,6 +12,7 @@ mod iface;
 mod mutate;
 mod prelude;
 pub mod scheme;
+pub mod scope;
 mod select;
 mod sig;
 mod simplify;
@@ -27,6 +28,7 @@ pub use hints::*;
 pub use iface::*;
 pub use mutate::*;
 pub use scheme::*;
+pub use scope::*;
 pub use select::*;
 pub use sig::*;
 
