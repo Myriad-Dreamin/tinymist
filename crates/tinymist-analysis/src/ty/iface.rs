@@ -1,8 +1,12 @@
+use ecow::EcoString;
 use typst::foundations::{Dict, Func, Module, Scope, Type};
 use typst::syntax::FileId;
 
-use super::BoundChecker;
-use crate::{syntax::Decl, ty::prelude::*};
+use super::{BoundCheckContext, BoundChecker};
+use crate::{
+    syntax::{Decl, DeclExpr},
+    ty::prelude::*,
+};
 
 /// A type that represents the interface of a type.
 #[derive(Debug, Clone, Copy)]
@@ -141,9 +145,13 @@ impl Ty {
         let mut worker = IfaceCheckDriver {
             ctx: context,
             checker,
+            visited_vars: FxHashSet::default(),
+            visited_nodes: FxHashSet::default(),
+            shadowed_fields: FxHashSet::default(),
         };
+        let mut bctx = BoundCheckContext::default();
 
-        worker.ty(self, pol);
+        worker.ty(self, pol, &mut bctx);
     }
 }
 
@@ -159,11 +167,26 @@ pub struct IfaceCheckContext {
 pub struct IfaceCheckDriver<'a> {
     ctx: IfaceCheckContext,
     checker: &'a mut dyn IfaceChecker,
+    visited_vars: FxHashSet<(DeclExpr, bool)>,
+    visited_nodes: FxHashSet<(std::mem::Discriminant<Ty>, usize, bool)>,
+    shadowed_fields: FxHashSet<EcoString>,
 }
 
 impl BoundChecker for IfaceCheckDriver<'_> {
     fn collect(&mut self, ty: &Ty, pol: bool) {
-        self.ty(ty, pol);
+        let mut bctx = BoundCheckContext::default();
+        self.ty(ty, pol, &mut bctx);
+    }
+
+    fn collect_with_ctx(&mut self, ty: &Ty, pol: bool, ctx: &mut BoundCheckContext) {
+        self.ty(ty, pol, ctx);
+    }
+
+    fn check_var(&mut self, u: &Interned<TypeVar>, pol: bool, ctx: &mut BoundCheckContext) {
+        if self.shadowed_fields.is_empty() && !self.visited_vars.insert((u.def.clone(), pol)) {
+            return;
+        }
+        ctx.check_var_rec(u, pol, self);
     }
 }
 
@@ -183,34 +206,63 @@ impl IfaceCheckDriver<'_> {
         true
     }
 
+    /// Emits a `RecordTy`, filtering out any fields currently shadowed by an
+    /// enclosing `WithRecord` override.
+    fn check_record(&mut self, sig: &Interned<RecordTy>, pol: bool) {
+        if self.shadowed_fields.is_empty()
+            || !sig
+                .names
+                .names
+                .iter()
+                .any(|n| self.shadowed_fields.contains(n.as_ref()))
+        {
+            self.checker.check(Iface::Dict(sig), &mut self.ctx, pol);
+            return;
+        }
+        let filtered: Vec<(StrRef, Ty)> = sig
+            .interface()
+            .filter(|(name, _)| !self.shadowed_fields.contains(name.as_ref()))
+            .map(|(name, ty)| (name.clone(), ty.clone()))
+            .collect();
+        if !filtered.is_empty() {
+            let rec = RecordTy::new(filtered);
+            self.checker.check(Iface::Dict(&rec), &mut self.ctx, pol);
+        }
+    }
+
     /// Checks the interface of the given type.
-    fn ty(&mut self, at: &Ty, pol: bool) {
+    fn ty(&mut self, at: &Ty, pol: bool, bctx: &mut BoundCheckContext) {
         crate::log_debug_ct!("check iface ty: {at:?}");
+
+        if !bctx.enter() {
+            return;
+        }
+        if self.shadowed_fields.is_empty()
+            && let Some((disc, addr)) = at.interned_id()
+            && !self.visited_nodes.insert((disc, addr, pol))
+        {
+            bctx.leave();
+            return;
+        }
 
         match at {
             Ty::Builtin(BuiltinTy::Stroke) if self.dict_as_iface() => {
-                self.checker
-                    .check(Iface::Dict(&FLOW_STROKE_DICT), &mut self.ctx, pol);
+                self.check_record(&FLOW_STROKE_DICT, pol);
             }
             Ty::Builtin(BuiltinTy::Margin) if self.dict_as_iface() => {
-                self.checker
-                    .check(Iface::Dict(&FLOW_MARGIN_DICT), &mut self.ctx, pol);
+                self.check_record(&FLOW_MARGIN_DICT, pol);
             }
             Ty::Builtin(BuiltinTy::Inset) if self.dict_as_iface() => {
-                self.checker
-                    .check(Iface::Dict(&FLOW_INSET_DICT), &mut self.ctx, pol);
+                self.check_record(&FLOW_INSET_DICT, pol);
             }
             Ty::Builtin(BuiltinTy::Outset) if self.dict_as_iface() => {
-                self.checker
-                    .check(Iface::Dict(&FLOW_OUTSET_DICT), &mut self.ctx, pol);
+                self.check_record(&FLOW_OUTSET_DICT, pol);
             }
             Ty::Builtin(BuiltinTy::Radius) if self.dict_as_iface() => {
-                self.checker
-                    .check(Iface::Dict(&FLOW_RADIUS_DICT), &mut self.ctx, pol);
+                self.check_record(&FLOW_RADIUS_DICT, pol);
             }
             Ty::Builtin(BuiltinTy::TextFont) if self.dict_as_iface() => {
-                self.checker
-                    .check(Iface::Dict(&FLOW_TEXT_FONT_DICT), &mut self.ctx, pol);
+                self.check_record(&FLOW_TEXT_FONT_DICT, pol);
             }
             Ty::Builtin(BuiltinTy::Args) => {
                 self.checker.check(Iface::Args { at }, &mut self.ctx, pol);
@@ -224,8 +276,30 @@ impl IfaceCheckDriver<'_> {
                                 .check(Iface::ModuleVal { val, at }, &mut self.ctx, pol);
                         }
                         Value::Dict(dict) => {
-                            self.checker
-                                .check(Iface::Value { val: dict, at }, &mut self.ctx, pol);
+                            if self.shadowed_fields.is_empty()
+                                || !dict
+                                    .iter()
+                                    .any(|(k, _)| self.shadowed_fields.contains(k.as_str()))
+                            {
+                                self.checker.check(
+                                    Iface::Value { val: dict, at },
+                                    &mut self.ctx,
+                                    pol,
+                                );
+                            } else {
+                                let filtered: Dict = dict
+                                    .iter()
+                                    .filter(|(k, _)| !self.shadowed_fields.contains(k.as_str()))
+                                    .map(|(k, v)| (k.clone(), v.clone()))
+                                    .collect();
+                                if !filtered.is_empty() {
+                                    self.checker.check(
+                                        Iface::Value { val: &filtered, at },
+                                        &mut self.ctx,
+                                        pol,
+                                    );
+                                }
+                            }
                         }
                         Value::Type(ty) => {
                             self.checker
@@ -321,8 +395,23 @@ impl IfaceCheckDriver<'_> {
             // // todo: tuple
             // Ty::Tuple(_) => {}
             Ty::Dict(sig) if self.dict_as_iface() => {
-                // self.check_dict_signature(sig, pol, self.checker);
-                self.checker.check(Iface::Dict(sig), &mut self.ctx, pol);
+                self.check_record(sig, pol);
+            }
+            Ty::WithRecord(ext) if self.dict_as_iface() => {
+                self.check_record(&ext.fields, pol);
+                let mut added = Vec::new();
+                for name in ext.fields.names.names.iter() {
+                    let key = EcoString::from(name.as_ref());
+                    if self.shadowed_fields.insert(key.clone()) {
+                        added.push(key);
+                    }
+                }
+                bctx.enter_shadow();
+                bctx.ty(&ext.base, pol, self);
+                bctx.leave_shadow();
+                for name in added {
+                    self.shadowed_fields.remove(&name);
+                }
             }
             Ty::Tuple(sig) if self.array_as_iface() => {
                 // self.check_dict_signature(sig, pol, self.checker);
@@ -335,7 +424,7 @@ impl IfaceCheckDriver<'_> {
             Ty::Args(..) => {
                 self.checker.check(Iface::Args { at }, &mut self.ctx, pol);
             }
-            Ty::Dict(..) => {
+            Ty::Dict(..) | Ty::WithRecord(..) => {
                 self.checker.check(
                     Iface::Type {
                         val: &Type::of::<typst::foundations::Dict>(),
@@ -355,14 +444,100 @@ impl IfaceCheckDriver<'_> {
                     pol,
                 );
             }
-            Ty::Var(..) => at.bounds(pol, self),
-            _ if at.has_bounds() => at.bounds(pol, self),
+            Ty::Inter(items) => {
+                let norm = super::dnf::normalize_boolean(at);
+                if norm != *at {
+                    bctx.keep_temp(norm.clone());
+                    self.ty(&norm, pol, bctx);
+                } else {
+                    for item in items.iter() {
+                        self.ty(item, pol, bctx);
+                    }
+                }
+            }
+            Ty::Neg(_) => {
+                let norm = super::dnf::normalize_boolean(at);
+                if norm != *at {
+                    bctx.keep_temp(norm.clone());
+                    self.ty(&norm, pol, bctx);
+                }
+            }
+            Ty::If(if_ty) => {
+                self.ty(&if_ty.then, pol, bctx);
+                self.ty(&if_ty.else_, pol, bctx);
+            }
+            Ty::Binary(bin) if bin.op == typst::syntax::ast::BinOp::Add => {
+                let [lhs, rhs] = bin.operands();
+                self.ty(lhs, pol, bctx);
+                self.ty(rhs, pol, bctx);
+            }
+            Ty::Var(..) => bctx.ty(at, pol, self),
+            _ if at.has_bounds() => bctx.ty(at, pol, self),
             _ => {}
         }
-        // Ty::Select(sel) => sel.ty.bounds(pol, &mut MethodDriver(self,
-        // &sel.select)), // todo: calculate these operators
-        // Ty::Unary(_) => {}
-        // Ty::Binary(_) => {}
-        // Ty::If(_) => {}
+
+        bctx.leave();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syntax::Decl;
+    use typst::syntax::ast::BinOp;
+
+    struct DictKeyCollector {
+        bounds: FxHashMap<DeclExpr, DynTypeBounds>,
+        keys: Vec<String>,
+    }
+
+    impl TyCtx for DictKeyCollector {
+        fn local_bind_of(&self, _var: &Interned<TypeVar>) -> Option<Ty> {
+            None
+        }
+
+        fn global_bounds(&self, var: &Interned<TypeVar>, _pol: bool) -> Option<DynTypeBounds> {
+            self.bounds.get(&var.def).cloned()
+        }
+    }
+
+    impl IfaceChecker for DictKeyCollector {
+        fn check(&mut self, iface: Iface, _ctx: &mut IfaceCheckContext, _pol: bool) -> Option<()> {
+            if let Iface::Dict(rec) = iface {
+                for name in rec.names.names.iter() {
+                    self.keys.push(name.as_ref().to_owned());
+                }
+            }
+            Some(())
+        }
+    }
+
+    #[test]
+    fn cyclic_if_and_binary_var_does_not_stack_overflow() {
+        let a = TypeVar::new("a".into(), Decl::lit("a").into());
+        let rec = RecordTy::new(vec![("alpha".into(), Ty::Any)]);
+
+        let cyclic_if = Ty::If(IfTy::new(
+            Ty::Boolean(None).into(),
+            Ty::Var(a.clone()).into(),
+            Ty::Dict(rec.clone()).into(),
+        ));
+        let cyclic_add = Ty::Binary(TypeBinary::new(
+            BinOp::Add,
+            Ty::Var(a.clone()),
+            Ty::Dict(rec),
+        ));
+
+        let mut a_bounds = DynTypeBounds::default();
+        a_bounds.ubs.insert_mut(cyclic_if);
+        a_bounds.lbs.insert_mut(cyclic_add);
+
+        let mut collector = DictKeyCollector {
+            bounds: [(a.def.clone(), a_bounds)].into_iter().collect(),
+            keys: Vec::new(),
+        };
+
+        Ty::Var(a).iface_surface(true, &mut collector);
+        assert!(collector.keys.iter().any(|k| k == "alpha"));
     }
 }

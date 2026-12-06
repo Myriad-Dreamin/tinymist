@@ -783,9 +783,18 @@ fn contains_signature_binders_inner(
         Ty::Param(param) => {
             contains_signature_binders_inner(&param.ty, traversed, type_var_traversed)
         }
-        Ty::Union(types) | Ty::Tuple(types) => types
+        Ty::Union(types) | Ty::Inter(types) | Ty::Tuple(types) => types
             .iter()
             .any(|ty| contains_signature_binders_inner(ty, traversed, type_var_traversed)),
+        Ty::Neg(inner) => contains_signature_binders_inner(inner, traversed, type_var_traversed),
+        Ty::WithRecord(ext) => {
+            contains_signature_binders_inner(&ext.base, traversed, type_var_traversed)
+                || ext
+                    .fields
+                    .types
+                    .iter()
+                    .any(|ty| contains_signature_binders_inner(ty, traversed, type_var_traversed))
+        }
         Ty::Let(bounds) => bounds
             .lbs
             .iter()
@@ -843,8 +852,17 @@ fn contains_type_var(ty: &Ty, traversed: &mut FxHashSet<Ty>) -> bool {
                     .is_some_and(|ty| contains_type_var(ty, traversed))
         }
         Ty::Param(param) => contains_type_var(&param.ty, traversed),
-        Ty::Union(types) | Ty::Tuple(types) => {
+        Ty::Union(types) | Ty::Inter(types) | Ty::Tuple(types) => {
             types.iter().any(|ty| contains_type_var(ty, traversed))
+        }
+        Ty::Neg(inner) => contains_type_var(inner, traversed),
+        Ty::WithRecord(ext) => {
+            contains_type_var(&ext.base, traversed)
+                || ext
+                    .fields
+                    .types
+                    .iter()
+                    .any(|ty| contains_type_var(ty, traversed))
         }
         Ty::Let(bounds) => bounds
             .lbs
@@ -1285,9 +1303,20 @@ mod tests {
                     );
                     let dumped = dumper.dump(source_ty);
 
+                    // Inside `else if type(pat) == array`, flow narrowing restricts
+                    // `pat` to `Type(array)`.
                     assert!(dumped.debug.contains("Type(array)"));
-                    assert!(dumped.debug.contains("Type(dictionary)"));
                     assert!(dumped.debug.contains(".map"));
+
+                    // The `pat` parameter itself still preserves both guarded types.
+                    let pat_var = info
+                        .vars
+                        .values()
+                        .find(|v| v.name().as_ref() == "pat")
+                        .expect("pat parameter must exist");
+                    let dumped_pat = dumper.dump(pat_var.as_type());
+                    assert!(dumped_pat.debug.contains("Type(array)"));
+                    assert!(dumped_pat.debug.contains("Type(dictionary)"));
                 });
             },
         );

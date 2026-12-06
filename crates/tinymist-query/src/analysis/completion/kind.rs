@@ -51,8 +51,11 @@ impl<'a> CompletionKindChecker<'a> {
             | Ty::Boolean(..)
             | Ty::Param(..)
             | Ty::Union(..)
+            | Ty::Inter(..)
+            | Ty::Neg(..)
             | Ty::Var(..)
             | Ty::Dict(..)
+            | Ty::WithRecord(..)
             | Ty::Array(..)
             | Ty::Tuple(..)
             | Ty::Args(..)
@@ -222,6 +225,8 @@ impl FnCompletionFeat {
             | Ty::Boolean(..)
             | Ty::Param(..)
             | Ty::Union(..)
+            | Ty::Inter(..)
+            | Ty::Neg(..)
             | Ty::Let(..)
             | Ty::Var(..)
             | Ty::Array(..)
@@ -232,7 +237,7 @@ impl FnCompletionFeat {
             | Ty::Unary(..)
             | Ty::Binary(..)
             | Ty::If(..) => {}
-            Ty::Dict(..) => {
+            Ty::Dict(..) | Ty::WithRecord(..) => {
                 self.has_static_member = true;
             }
         }
@@ -266,7 +271,8 @@ pub(crate) fn type_to_completion_kind(ty: &Ty) -> CompletionKind {
             _ => CompletionKind::Variable,
         },
         Ty::Let(bounds) => fold_ty_kind(bounds.ubs.iter().chain(bounds.lbs.iter())),
-        Ty::Union(types) => fold_ty_kind(types.iter()),
+        Ty::Union(types) | Ty::Inter(types) => fold_ty_kind(types.iter()),
+        Ty::Neg(..) | Ty::WithRecord(..) => CompletionKind::Constant,
         Ty::Boolean(..)
         | Ty::Param(..)
         | Ty::Var(..)

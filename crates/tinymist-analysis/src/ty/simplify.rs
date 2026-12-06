@@ -18,7 +18,17 @@ struct CompactTy {
 
 #[allow(clippy::mutable_key_type)]
 fn collect_input_type_vars(ty: &Ty, vars: &mut FxHashSet<DeclExpr>, traversed: &mut FxHashSet<Ty>) {
-    if !traversed.insert(ty.clone()) {
+    collect_input_type_vars_inner(ty, vars, traversed, 0);
+}
+
+#[allow(clippy::mutable_key_type)]
+fn collect_input_type_vars_inner(
+    ty: &Ty,
+    vars: &mut FxHashSet<DeclExpr>,
+    traversed: &mut FxHashSet<Ty>,
+    depth: usize,
+) {
+    if depth >= 64 || !traversed.insert(ty.clone()) {
         return;
     }
 
@@ -27,39 +37,46 @@ fn collect_input_type_vars(ty: &Ty, vars: &mut FxHashSet<DeclExpr>, traversed: &
             vars.insert(var.def.clone());
         }
         Ty::Func(_) | Ty::With(_) => {}
-        Ty::Param(param) => collect_input_type_vars(&param.ty, vars, traversed),
-        Ty::Union(types) | Ty::Tuple(types) => {
+        Ty::Param(param) => collect_input_type_vars_inner(&param.ty, vars, traversed, depth + 1),
+        Ty::Union(types) | Ty::Inter(types) | Ty::Tuple(types) => {
             for ty in types.iter() {
-                collect_input_type_vars(ty, vars, traversed);
+                collect_input_type_vars_inner(ty, vars, traversed, depth + 1);
+            }
+        }
+        Ty::Neg(inner) => collect_input_type_vars_inner(inner, vars, traversed, depth + 1),
+        Ty::WithRecord(ext) => {
+            collect_input_type_vars_inner(&ext.base, vars, traversed, depth + 1);
+            for ty in ext.fields.types.iter() {
+                collect_input_type_vars_inner(ty, vars, traversed, depth + 1);
             }
         }
         Ty::Let(bounds) => {
             for ty in bounds.lbs.iter().chain(&bounds.ubs) {
-                collect_input_type_vars(ty, vars, traversed);
+                collect_input_type_vars_inner(ty, vars, traversed, depth + 1);
             }
         }
         Ty::Dict(record) => {
             for ty in record.types.iter() {
-                collect_input_type_vars(ty, vars, traversed);
+                collect_input_type_vars_inner(ty, vars, traversed, depth + 1);
             }
         }
-        Ty::Array(elem) => collect_input_type_vars(elem, vars, traversed),
+        Ty::Array(elem) => collect_input_type_vars_inner(elem, vars, traversed, depth + 1),
         Ty::Args(sig) | Ty::Pattern(sig) => {
             for input in sig.inputs() {
-                collect_input_type_vars(input, vars, traversed);
+                collect_input_type_vars_inner(input, vars, traversed, depth + 1);
             }
         }
-        Ty::Select(select) => collect_input_type_vars(&select.ty, vars, traversed),
-        Ty::Unary(unary) => collect_input_type_vars(&unary.lhs, vars, traversed),
+        Ty::Select(select) => collect_input_type_vars_inner(&select.ty, vars, traversed, depth + 1),
+        Ty::Unary(unary) => collect_input_type_vars_inner(&unary.lhs, vars, traversed, depth + 1),
         Ty::Binary(binary) => {
             let [lhs, rhs] = binary.operands();
-            collect_input_type_vars(lhs, vars, traversed);
-            collect_input_type_vars(rhs, vars, traversed);
+            collect_input_type_vars_inner(lhs, vars, traversed, depth + 1);
+            collect_input_type_vars_inner(rhs, vars, traversed, depth + 1);
         }
         Ty::If(if_ty) => {
-            collect_input_type_vars(&if_ty.cond, vars, traversed);
-            collect_input_type_vars(&if_ty.then, vars, traversed);
-            collect_input_type_vars(&if_ty.else_, vars, traversed);
+            collect_input_type_vars_inner(&if_ty.cond, vars, traversed, depth + 1);
+            collect_input_type_vars_inner(&if_ty.then, vars, traversed, depth + 1);
+            collect_input_type_vars_inner(&if_ty.else_, vars, traversed, depth + 1);
         }
         Ty::Any | Ty::Boolean(_) | Ty::Builtin(_) | Ty::Value(_) => {}
     }
@@ -88,6 +105,7 @@ impl TypeInfo {
 
             positives: &mut cache.positives,
             negatives: &mut cache.negatives,
+            depth: 0,
         };
 
         worker.simplify(ty, principal, &mut signature_binders)
@@ -107,9 +125,11 @@ struct TypeSimplifier<'a, 'b> {
     input_var_cache: FxHashSet<Ty>,
     negatives: &'b mut FxHashSet<DeclExpr>,
     positives: &'b mut FxHashSet<DeclExpr>,
+    depth: usize,
 }
 
 impl TypeSimplifier<'_, '_> {
+    const MAX_DEPTH: usize = 64;
     /// Simplifies the given type.
     fn simplify(
         &mut self,
@@ -129,10 +149,18 @@ impl TypeSimplifier<'_, '_> {
 
     /// Analyzes the given type.
     fn analyze(&mut self, ty: &Ty, pol: bool, signature_binders: &mut FxHashSet<DeclExpr>) {
+        if self.depth >= Self::MAX_DEPTH {
+            return;
+        }
         if !self.analyze_cache.insert((ty.clone(), pol)) {
             return;
         }
+        self.depth += 1;
+        self.analyze_inner(ty, pol, signature_binders);
+        self.depth -= 1;
+    }
 
+    fn analyze_inner(&mut self, ty: &Ty, pol: bool, signature_binders: &mut FxHashSet<DeclExpr>) {
         match ty {
             Ty::Var(var) => {
                 if self.principal && signature_binders.contains(&var.def) {
@@ -232,8 +260,15 @@ impl TypeSimplifier<'_, '_> {
                 self.analyze(&if_expr.then, pol, signature_binders);
                 self.analyze(&if_expr.else_, pol, signature_binders);
             }
-            Ty::Union(types) => {
+            Ty::Union(types) | Ty::Inter(types) => {
                 for ty in types.iter() {
+                    self.analyze(ty, pol, signature_binders);
+                }
+            }
+            Ty::Neg(inner) => self.analyze(inner, !pol, signature_binders),
+            Ty::WithRecord(ext) => {
+                self.analyze(&ext.base, pol, signature_binders);
+                for ty in ext.fields.types.iter() {
                     self.analyze(ty, pol, signature_binders);
                 }
             }
@@ -260,11 +295,26 @@ impl TypeSimplifier<'_, '_> {
 
     /// Transforms the given type.
     fn transform(&mut self, ty: &Ty, pol: bool, signature_binders: &FxHashSet<DeclExpr>) -> Ty {
+        if self.depth >= Self::MAX_DEPTH {
+            return ty.clone();
+        }
         let cache_key = (ty.clone(), pol);
         if let Some(cano) = self.transform_cache.get(&cache_key) {
             return cano.clone();
         }
+        self.depth += 1;
+        let cano = self.transform_inner(ty, pol, signature_binders);
+        self.depth -= 1;
+        self.transform_cache.insert(cache_key, cano.clone());
+        cano
+    }
 
+    fn transform_inner(
+        &mut self,
+        ty: &Ty,
+        pol: bool,
+        signature_binders: &FxHashSet<DeclExpr>,
+    ) -> Ty {
         let cano = match ty {
             Ty::Let(bounds) => self.transform_let(
                 bounds.lbs.iter(),
@@ -316,6 +366,16 @@ impl TypeSimplifier<'_, '_> {
 
                 Ty::Dict(mutated.into())
             }
+            Ty::WithRecord(ext) => {
+                let base = self.transform(&ext.base, pol, signature_binders);
+                let mut mutated = ext.fields.as_ref().clone();
+                mutated.types = self.transform_seq(&mutated.types, pol, signature_binders);
+                let fields = Interned::new(mutated);
+                match base {
+                    Ty::Dict(rec) => Ty::Dict(rec.merge_override(&fields)),
+                    other => Ty::WithRecord(RecordExtTy::new(other.into(), fields)),
+                }
+            }
             Ty::Tuple(tup) => self.transform_tuple(tup, pol, signature_binders),
             Ty::Array(arr) => Ty::Array(self.transform(arr, pol, signature_binders).into()),
             Ty::With(with) => {
@@ -334,6 +394,11 @@ impl TypeSimplifier<'_, '_> {
                 let [lhs, rhs] = binary.operands();
                 let lhs = self.transform(lhs, pol, signature_binders);
                 let rhs = self.transform(rhs, pol, signature_binders);
+                if binary.op == typst::syntax::ast::BinOp::Add
+                    && let (Ty::Dict(l), Ty::Dict(r)) = (&lhs, &rhs)
+                {
+                    return Ty::Dict(l.merge_override(r));
+                }
 
                 Ty::Binary(TypeBinary::new(binary.op, lhs, rhs))
             }
@@ -343,12 +408,36 @@ impl TypeSimplifier<'_, '_> {
                 self.transform(&if_ty.else_, pol, signature_binders).into(),
             )),
             Ty::Union(types) => {
-                let seq = types
+                let mut saw_never = false;
+                let seq: Vec<Ty> = types
                     .iter()
-                    .map(|ty| self.transform(ty, pol, signature_binders));
-                let seq_no_any = seq.filter(|ty| !matches!(ty, Ty::Any));
-                let seq = seq_no_any.collect::<Vec<_>>();
-                Ty::from_types(seq.into_iter())
+                    .map(|ty| self.transform(ty, pol, signature_binders))
+                    .filter(|ty| {
+                        if matches!(ty, Ty::Builtin(BuiltinTy::Never)) {
+                            saw_never = true;
+                            false
+                        } else {
+                            !matches!(ty, Ty::Any)
+                        }
+                    })
+                    .collect();
+                if seq.is_empty() && saw_never {
+                    Ty::Builtin(BuiltinTy::Never)
+                } else {
+                    Ty::from_types(seq.into_iter())
+                }
+            }
+            Ty::Inter(types) => {
+                let seq: Vec<Ty> = types
+                    .iter()
+                    .map(|ty| self.transform(ty, pol, signature_binders))
+                    .collect();
+                let raw = Ty::from_inter(seq);
+                super::dnf::normalize_boolean(&raw)
+            }
+            Ty::Neg(inner) => {
+                let inner = self.transform(inner, !pol, signature_binders);
+                super::dnf::normalize_boolean(&Ty::Neg(inner.into()))
             }
             Ty::Param(param) => {
                 let mut param = param.as_ref().clone();
@@ -357,10 +446,14 @@ impl TypeSimplifier<'_, '_> {
                 Ty::Param(param.into())
             }
             Ty::Select(sel) => {
-                let mut sel = sel.as_ref().clone();
-                sel.ty = self.transform(&sel.ty, pol, signature_binders).into();
-
-                Ty::Select(sel.into())
+                let base = self.transform(&sel.ty, pol, signature_binders);
+                if let Some(resolved) = Self::resolve_select_field(&base, &sel.select) {
+                    resolved
+                } else {
+                    let mut sel = sel.as_ref().clone();
+                    sel.ty = base.into();
+                    Ty::Select(sel.into())
+                }
             }
 
             Ty::Value(ins_ty) => Ty::Value(ins_ty.clone()),
@@ -369,8 +462,83 @@ impl TypeSimplifier<'_, '_> {
             Ty::Builtin(ty) => Ty::Builtin(ty.clone()),
         };
 
-        self.transform_cache.insert(cache_key, cano.clone());
         cano
+    }
+
+    fn resolve_select_field(base: &Ty, key: &StrRef) -> Option<Ty> {
+        let mut memo = FxHashMap::default();
+        Self::resolve_select_field_rec(base, key, &mut memo, 0)
+    }
+
+    fn resolve_select_field_rec(
+        base: &Ty,
+        key: &StrRef,
+        memo: &mut FxHashMap<(std::mem::Discriminant<Ty>, usize), Option<Ty>>,
+        depth: usize,
+    ) -> Option<Ty> {
+        const MAX_SELECT_DEPTH: usize = 32;
+        if depth >= MAX_SELECT_DEPTH {
+            return None;
+        }
+        let node_key = base.interned_id();
+        if let Some(nk) = node_key
+            && let Some(cached) = memo.get(&nk)
+        {
+            return cached.clone();
+        }
+        let res = match base {
+            Ty::Dict(rec) => rec.field_by_name(key).cloned(),
+            Ty::Value(ins) => match &ins.val {
+                Value::Dict(dict) => dict
+                    .get(key.as_ref())
+                    .ok()
+                    .map(|val| Ty::Value(InsTy::new(val.clone()))),
+                _ => None,
+            },
+            Ty::WithRecord(ext) => ext
+                .fields
+                .field_by_name(key)
+                .cloned()
+                .or_else(|| Self::resolve_select_field_rec(&ext.base, key, memo, depth + 1)),
+            Ty::Let(bounds) => {
+                if bounds.lbs.is_empty() {
+                    None
+                } else {
+                    let mut found = Vec::with_capacity(bounds.lbs.len());
+                    for lb in &bounds.lbs {
+                        found.push(Self::resolve_select_field_rec(lb, key, memo, depth + 1)?);
+                    }
+                    Some(Ty::from_types(found.into_iter()))
+                }
+            }
+            Ty::Union(items) => {
+                if items.is_empty() {
+                    None
+                } else {
+                    let mut found = Vec::with_capacity(items.len());
+                    for t in items.iter() {
+                        found.push(Self::resolve_select_field_rec(t, key, memo, depth + 1)?);
+                    }
+                    Some(Ty::from_types(found.into_iter()))
+                }
+            }
+            Ty::Inter(items) => {
+                let found: Vec<Ty> = items
+                    .iter()
+                    .filter_map(|t| Self::resolve_select_field_rec(t, key, memo, depth + 1))
+                    .collect();
+                if found.is_empty() {
+                    None
+                } else {
+                    Some(Ty::from_inter(found.into_iter()))
+                }
+            }
+            _ => None,
+        };
+        if let Some(nk) = node_key {
+            memo.insert(nk, res.clone());
+        }
+        res
     }
 
     /// Transforms the given sequence of types.
@@ -403,12 +571,18 @@ impl TypeSimplifier<'_, '_> {
 
         if !self.principal || ((pol) && !decl.is_some_and(|decl| self.negatives.contains(decl))) {
             for lb in lbs_iter {
-                lbs.insert(self.transform(lb, pol, signature_binders));
+                let t = self.transform(lb, pol, signature_binders);
+                if !matches!(t, Ty::Any) {
+                    lbs.insert(t);
+                }
             }
         }
         if !self.principal || ((!pol) && !decl.is_some_and(|decl| self.positives.contains(decl))) {
             for ub in ubs_iter {
-                ubs.insert(self.transform(ub, !pol, signature_binders));
+                let t = self.transform(ub, !pol, signature_binders);
+                if !matches!(t, Ty::Any) {
+                    ubs.insert(t);
+                }
             }
         }
 
@@ -421,6 +595,8 @@ impl TypeSimplifier<'_, '_> {
             }
         } else if lbs.is_empty() && ubs.len() == 1 {
             return ubs.into_iter().next().unwrap();
+        } else if lbs.len() == 1 && lbs == ubs {
+            return lbs.into_iter().next().unwrap();
         }
 
         // todo: bad performance
@@ -617,6 +793,7 @@ mod tests {
             input_var_cache: FxHashSet::default(),
             positives: &mut positives,
             negatives: &mut negatives,
+            depth: 0,
         };
         let mut signature_binders = FxHashSet::default();
 

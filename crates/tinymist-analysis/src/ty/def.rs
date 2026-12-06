@@ -54,6 +54,10 @@ pub enum Ty {
     /// A union type, whose negation is intersection type.
     /// `t := t1 | t2 | ... | tn, t^- := t1 & t2 & ... & tn`
     Union(Interned<Vec<Ty>>),
+    /// A first-class intersection type (`t1 & t2 & ... & tn`).
+    Inter(Interned<Vec<Ty>>),
+    /// A first-class negation type (`~t`).
+    Neg(TyRef),
     /// A frozen type variable.
     /// `t :> t1 | t2 | ... | tn <: f1 & f2 & ... & fn`
     Let(Interned<TypeBounds>),
@@ -63,6 +67,8 @@ pub enum Ty {
     // Composite Types
     /// A typst dictionary type.
     Dict(Interned<RecordTy>),
+    /// A dictionary extended with overriding fields (`base + {fields}`).
+    WithRecord(Interned<RecordExtTy>),
     /// An array type.
     Array(TyRef),
     /// A tuple type.
@@ -97,6 +103,7 @@ impl fmt::Debug for Ty {
             Ty::Func(func) => write!(f, "{func:?}"),
             Ty::Pattern(pat) => write!(f, "{pat:?}"),
             Ty::Dict(record) => write!(f, "{record:?}"),
+            Ty::WithRecord(ext) => write!(f, "({:?} + {:?})", ext.base, ext.fields),
             Ty::Array(arr) => write!(f, "Array<{arr:?}>"),
             Ty::Tuple(elems) => {
                 f.write_str("(")?;
@@ -117,6 +124,17 @@ impl fmt::Debug for Ty {
                 }
                 f.write_str(")")
             }
+            Ty::Inter(types) => {
+                f.write_str("(")?;
+                if let Some((first, u)) = types.split_first() {
+                    write!(f, "{first:?}")?;
+                    for u in u {
+                        write!(f, " & {u:?}")?;
+                    }
+                }
+                f.write_str(")")
+            }
+            Ty::Neg(inner) => write!(f, "~{inner:?}"),
             Ty::Let(bounds) => write!(f, "({bounds:?})"),
             Ty::Param(param) => write!(f, "{:?}: {:?}", param.name, param.ty),
             Ty::Var(var) => var.fmt(f),
@@ -138,7 +156,29 @@ impl fmt::Debug for Ty {
 impl Ty {
     /// Whether the type is a dictionary type.
     pub fn is_dict(&self) -> bool {
-        matches!(self, Ty::Dict(..))
+        matches!(self, Ty::Dict(..) | Ty::WithRecord(..))
+    }
+
+    /// Returns a pointer-based identity `(discriminant, ptr_addr)` for
+    /// heap-interned compound `Ty` variants, suitable for O(1) DAG memoization
+    /// within a single traversal where all visited `Ty` values stay alive.
+    pub fn interned_id(&self) -> Option<(std::mem::Discriminant<Ty>, usize)> {
+        let addr = match self {
+            Ty::Func(x) | Ty::Args(x) | Ty::Pattern(x) => x.as_ref() as *const _ as usize,
+            Ty::With(x) => x.as_ref() as *const _ as usize,
+            Ty::Dict(x) => x.as_ref() as *const _ as usize,
+            Ty::WithRecord(x) => x.as_ref() as *const _ as usize,
+            Ty::Array(x) | Ty::Neg(x) => x.as_ref() as *const _ as usize,
+            Ty::Tuple(x) | Ty::Union(x) | Ty::Inter(x) => x.as_ref() as *const _ as usize,
+            Ty::Param(x) => x.as_ref() as *const _ as usize,
+            Ty::Select(x) => x.as_ref() as *const _ as usize,
+            Ty::Unary(x) => x.as_ref() as *const _ as usize,
+            Ty::Binary(x) => x.as_ref() as *const _ as usize,
+            Ty::If(x) => x.as_ref() as *const _ as usize,
+            Ty::Let(x) => x.as_ref() as *const _ as usize,
+            Ty::Any | Ty::Boolean(_) | Ty::Builtin(_) | Ty::Value(_) | Ty::Var(_) => return None,
+        };
+        Some((std::mem::discriminant(self), addr))
     }
 
     /// Creates a union type from two types.
@@ -162,11 +202,31 @@ impl Ty {
         }
     }
 
-    /// Creates a union type from an iterator of types.     
+    /// Creates a union type from an iterator of types.
     pub fn iter_union(iter: impl IntoIterator<Item = Ty>) -> Self {
         let mut v: Vec<Ty> = iter.into_iter().collect();
         v.sort();
         Ty::Union(Interned::new(v))
+    }
+
+    /// Creates an intersection type from an iterator of types.
+    pub fn from_inter(iter: impl IntoIterator<Item = Ty>) -> Self {
+        let mut v: Vec<Ty> = Vec::new();
+        for ty in iter {
+            match ty {
+                Ty::Any => {}
+                Ty::Builtin(BuiltinTy::Never) => return Ty::Builtin(BuiltinTy::Never),
+                Ty::Inter(inner) => v.extend(inner.iter().cloned()),
+                other => v.push(other),
+            }
+        }
+        v.sort();
+        v.dedup();
+        match v.len() {
+            0 => Ty::Any,
+            1 => v.into_iter().next().unwrap(),
+            _ => Ty::Inter(Interned::new(v)),
+        }
     }
 
     /// Creates an undefined type (which will emit an error).
@@ -427,6 +487,8 @@ pub struct DynTypeBounds {
     pub lbs: rpds::RedBlackTreeSetSync<Ty>,
     /// The upper bounds
     pub ubs: rpds::RedBlackTreeSetSync<Ty>,
+    /// Polar value hints (`H+`, `H-`) orthogonal to subtyping bounds.
+    pub hints: super::PolarHints,
 }
 
 impl From<TypeBounds> for DynTypeBounds {
@@ -434,6 +496,7 @@ impl From<TypeBounds> for DynTypeBounds {
         Self {
             lbs: bounds.lbs.into_iter().collect(),
             ubs: bounds.ubs.into_iter().collect(),
+            hints: super::PolarHints::default(),
         }
     }
 }
@@ -977,6 +1040,53 @@ impl RecordTy {
             names: Interned::new(names),
         })
     }
+
+    /// Merges `self` with overriding fields from `overrides` (`self + overrides`).
+    pub fn merge_override(&self, overrides: &Self) -> Interned<Self> {
+        let mut merged: FxHashMap<StrRef, Ty> = self
+            .interface()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (k, v) in overrides.interface() {
+            merged.insert(k.clone(), v.clone());
+        }
+        Self::new(merged.into_iter().collect())
+    }
+
+    /// Intersects two record types field-wise (`self & other`).
+    pub fn merge_inter(&self, other: &Self) -> Interned<Self> {
+        let mut merged: FxHashMap<StrRef, Ty> = self
+            .interface()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (k, v) in other.interface() {
+            merged
+                .entry(k.clone())
+                .and_modify(|existing| {
+                    if existing != v {
+                        *existing = Ty::from_inter([existing.clone(), v.clone()]);
+                    }
+                })
+                .or_insert_with(|| v.clone());
+        }
+        Self::new(merged.into_iter().collect())
+    }
+}
+
+/// A record extension (`base + fields`) where `fields` override keys in `base`.
+#[derive(Hash, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct RecordExtTy {
+    /// The base dictionary expression type.
+    pub base: TyRef,
+    /// Overriding fields layered on top of `base`.
+    pub fields: Interned<RecordTy>,
+}
+
+impl RecordExtTy {
+    /// Creates a new record extension type.
+    pub fn new(base: TyRef, fields: Interned<RecordTy>) -> Interned<Self> {
+        Interned::new(Self { base, fields })
+    }
 }
 
 impl TypeInterface for RecordTy {
@@ -1452,6 +1562,16 @@ pub struct TypeInfo {
     pub revision: usize,
     /// The exported types.
     pub exports: FxHashMap<StrRef, Ty>,
+    /// Root types eligible for lazy polymorphic scheme construction (populated
+    /// cheaply on function definitions and module exports without building
+    /// schemes upfront).
+    pub scheme_roots: FxHashMap<DeclExpr, Ty>,
+    /// External scheme providers forwarded across file imports
+    /// (`imported_decl -> (provider_type_info, provider_decl)`), resolved lazily
+    /// only when a callee is actually invoked.
+    pub external_scheme_sources: FxHashMap<DeclExpr, (Arc<TypeInfo>, DeclExpr)>,
+    /// Lazy per-declaration cache of built [`super::scheme::PolyScheme`]s.
+    export_schemes: Mutex<FxHashMap<DeclExpr, Option<Arc<super::scheme::PolyScheme>>>>,
     /// The typing on definitions.
     pub vars: FxHashMap<DeclExpr, TypeVarBounds>,
     /// The checked documentation of definitions.
@@ -1484,6 +1604,55 @@ impl TyCtx for TypeInfo {
 }
 
 impl TypeInfo {
+    /// Invalidates any registered or cached polymorphic scheme for `decl`
+    /// (e.g. when a function binding is reassigned).
+    pub fn invalidate_scheme(&mut self, decl: &DeclExpr) {
+        self.scheme_roots.remove(decl);
+        self.external_scheme_sources.remove(decl);
+        self.export_schemes.lock().remove(decl);
+    }
+
+    /// Lazily resolves or builds the compact [`super::scheme::PolyScheme`] for
+    /// `decl`, caching the result per declaration so uncalled functions and
+    /// unused exports never pay `PolyScheme::build` cost.
+    pub fn get_or_build_scheme(&self, decl: &DeclExpr) -> Option<Arc<super::scheme::PolyScheme>> {
+        self.get_or_build_scheme_inner(decl, 0).ok().flatten()
+    }
+
+    fn get_or_build_scheme_inner(
+        &self,
+        decl: &DeclExpr,
+        depth: usize,
+    ) -> Result<Option<Arc<super::scheme::PolyScheme>>, ()> {
+        const MAX_PROVIDER_HOPS: usize = 8;
+        if depth >= MAX_PROVIDER_HOPS {
+            return Err(());
+        }
+        if let Some(cached) = self.export_schemes.lock().get(decl) {
+            return Ok(cached.clone());
+        }
+        if let Some((ext_info, ext_decl)) = self.external_scheme_sources.get(decl) {
+            // Propagate hop-limit timeouts without caching `None` on intermediate aliases.
+            let built = ext_info.get_or_build_scheme_inner(ext_decl, depth + 1)?;
+            return Ok(self
+                .export_schemes
+                .lock()
+                .entry(decl.clone())
+                .or_insert(built)
+                .clone());
+        }
+        let Some(root) = self.scheme_roots.get(decl) else {
+            return Ok(None);
+        };
+        let built = Some(Arc::new(super::scheme::PolyScheme::build(&self.vars, root)));
+        Ok(self
+            .export_schemes
+            .lock()
+            .entry(decl.clone())
+            .or_insert(built)
+            .clone())
+    }
+
     /// Gets the type of a syntax structure.
     pub fn type_of_span(&self, site: Span) -> Option<Ty> {
         self.mapping
@@ -1662,6 +1831,7 @@ impl_internable!(TypeVar,);
 impl_internable!(SigWithTy,);
 impl_internable!(SigTy,);
 impl_internable!(RecordTy,);
+impl_internable!(RecordExtTy,);
 impl_internable!(SelectTy,);
 impl_internable!(TypeUnary,);
 impl_internable!(TypeBinary,);

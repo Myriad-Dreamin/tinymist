@@ -9,7 +9,7 @@ Range: 40:24:40:38
 let known-nonempty(
   pat: any | dictionary,
   known: dictionary,
-) = any;
+) = bool | none;
 ```
 
 

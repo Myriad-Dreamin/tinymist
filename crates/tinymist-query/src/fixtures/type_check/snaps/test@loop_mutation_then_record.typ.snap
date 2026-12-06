@@ -10,7 +10,7 @@ input_file: crates/tinymist-query/src/fixtures/type_check/loop_mutation_then_rec
 "order" = Array<(Type(str) | "")>
 "row" = Any
 "key" = ( ⪰ Type(str) | "")
-"bucket" = ( ⪰ Any | Array<Any>)
+"bucket" = Array<Any>
 =====
 5..14 -> @bucket-by
 15..19 -> @data

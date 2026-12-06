@@ -57,6 +57,11 @@ struct TypeDescriber {
     value: bool,
     /// The cache to describe types.
     described: HashMap<u128, EcoString>,
+    /// Visited interned DAG node identities for the current `describe_root` call.
+    visited: FxHashSet<(std::mem::Discriminant<Ty>, usize)>,
+    /// Temporary normalized types pinned for the lifetime of `visited` so
+    /// interned addresses cannot be recycled mid-traversal.
+    kept_temps: Vec<Ty>,
     /// The results of the description.
     results: HashSet<EcoString>,
     /// The functions to describe.
@@ -72,7 +77,9 @@ impl TypeDescriber {
             return Some(t.clone());
         }
 
+        let saved_visited = std::mem::take(&mut self.visited);
         let res = self.describe(ty);
+        self.visited = saved_visited;
         if !res.is_empty() {
             return Some(res);
         }
@@ -149,21 +156,66 @@ impl TypeDescriber {
         }
     }
 
-    /// Describes the given type.
+    /// Marks an interned `Ty` node as visited (keyed by variant discriminant +
+    /// pointer address so `Union` and `Inter` sharing an interned `Vec<Ty>` stay
+    /// distinct).
+    fn visit_node(&mut self, ty: &Ty) -> bool {
+        const MAX_DESCRIBE_NODES: usize = 2048;
+        if self.visited.len() >= MAX_DESCRIBE_NODES {
+            return false;
+        }
+        let Some(key) = ty.interned_id() else {
+            return true;
+        };
+        self.visited.insert(key)
+    }
+
     fn describe(&mut self, ty: &Ty) -> EcoString {
         match ty {
             Ty::Var(..) => {}
             Ty::Union(types) => {
-                self.describe_iter(types);
+                if self.visit_node(ty) {
+                    self.describe_iter(types);
+                }
+            }
+            Ty::Inter(items) => {
+                if !self.visit_node(ty) {
+                    return EcoString::new();
+                }
+                let norm = super::dnf::normalize_boolean(ty);
+                if norm != *ty {
+                    self.kept_temps.push(norm.clone());
+                    return self.describe(&norm);
+                }
+                let concrete: Vec<Ty> = items
+                    .iter()
+                    .filter(|t| !matches!(t, Ty::Var(_) | Ty::Neg(_) | Ty::Any))
+                    .cloned()
+                    .collect();
+                if !concrete.is_empty() {
+                    self.describe_iter(&concrete);
+                    return EcoString::new();
+                }
+                return "any".into();
+            }
+            Ty::Neg(_) => {
+                let norm = super::dnf::normalize_boolean(ty);
+                if norm != *ty {
+                    self.kept_temps.push(norm.clone());
+                    return self.describe(&norm);
+                }
+                return "any".into();
             }
             Ty::Let(bounds) => {
-                self.describe_iter(&bounds.lbs);
-                self.describe_iter(&bounds.ubs);
+                if self.visit_node(ty) {
+                    self.describe_iter(&bounds.lbs);
+                    self.describe_iter(&bounds.ubs);
+                }
             }
             Ty::Func(func) => {
                 self.functions.push(func.clone());
             }
-            Ty::Dict(..) => {
+            Ty::Dict(..) | Ty::WithRecord(..) => {
                 return "dictionary".into();
             }
             Ty::Tuple(..) => {
@@ -230,8 +282,50 @@ impl TypeDescriber {
             Ty::Pattern(..) => {
                 return "pattern".into();
             }
-            Ty::Unary(un) if un.op == crate::syntax::UnaryOp::Context => return "content".into(),
-            Ty::Select(..) | Ty::Unary(..) | Ty::Binary(..) | Ty::If(..) => return "any".into(),
+            Ty::If(if_ty) => {
+                if !self.visit_node(ty) {
+                    return EcoString::new();
+                }
+                let t = self.describe(&if_ty.then);
+                if !t.is_empty() {
+                    self.results.insert(t);
+                }
+                let e = self.describe(&if_ty.else_);
+                if !e.is_empty() {
+                    self.results.insert(e);
+                }
+            }
+            Ty::Binary(bin) => {
+                use typst::syntax::ast::BinOp;
+                match bin.op {
+                    BinOp::Eq
+                    | BinOp::Neq
+                    | BinOp::Lt
+                    | BinOp::Gt
+                    | BinOp::Leq
+                    | BinOp::Geq
+                    | BinOp::And
+                    | BinOp::Or
+                    | BinOp::In
+                    | BinOp::NotIn => return "bool".into(),
+                    BinOp::Assign
+                    | BinOp::AddAssign
+                    | BinOp::SubAssign
+                    | BinOp::MulAssign
+                    | BinOp::DivAssign => return "none".into(),
+                    _ => return "any".into(),
+                }
+            }
+            Ty::Unary(un) => {
+                use crate::syntax::UnaryOp;
+                match un.op {
+                    UnaryOp::Not => return "bool".into(),
+                    UnaryOp::TypeOf => return "type".into(),
+                    UnaryOp::Context => return "content".into(),
+                    _ => return "any".into(),
+                }
+            }
+            Ty::Select(..) => return "any".into(),
         }
 
         EcoString::new()

@@ -120,11 +120,38 @@ impl TypeChecker<'_> {
 
     fn check_block(&mut self, exprs: &Interned<Vec<Expr>>) -> Ty {
         let mut joiner = Joiner::default();
+        let mut saved_flow = self.flow_env.clone();
 
         for child in exprs.iter() {
-            joiner.join(self.check(child));
+            let child_ty = self.check(child);
+            // Early-exit guard narrowing: if one branch of an `if` terminates
+            // (`return` / `panic` / `break` / `continue`), narrow subsequent
+            // statements in this block with the surviving branch's predicate.
+            if let Expr::Conditional(if_expr) = child
+                && let Ty::If(if_ty) = &child_ty
+            {
+                let then_term = Joiner::split_control(if_ty.then.as_ref().clone()).terminal;
+                let else_term = Joiner::split_control(if_ty.else_.as_ref().clone()).terminal;
+                if then_term != else_term {
+                    let bn = self.extract_branch_narrowing(&if_expr.cond);
+                    if then_term {
+                        self.apply_narrowing(bn.else_env);
+                    } else {
+                        self.apply_narrowing(bn.then_env);
+                    }
+                }
+            } else {
+                let assert_narrow = self.extract_assert_narrowing(child);
+                if !assert_narrow.is_empty() {
+                    self.apply_narrowing(assert_narrow);
+                }
+            }
+            joiner.join(child_ty);
         }
 
+        // Drop any outer narrowings invalidated by assignments inside this block.
+        saved_flow.retain(|k, _| self.flow_env.contains_key(k));
+        self.flow_env = saved_flow;
         joiner.finalize()
     }
 
@@ -459,9 +486,29 @@ impl TypeChecker<'_> {
 
     fn check_binary(&mut self, binary: &Interned<BinExpr>) -> Ty {
         let op = binary.op;
-        let [lhs, rhs] = binary.operands();
-        let lhs = self.check(lhs);
-        let rhs = self.check(rhs);
+        let [lhs_expr, rhs_expr] = binary.operands();
+        let is_assign_op = matches!(
+            op,
+            ast::BinOp::Assign
+                | ast::BinOp::AddAssign
+                | ast::BinOp::SubAssign
+                | ast::BinOp::MulAssign
+                | ast::BinOp::DivAssign
+        );
+        // For assignments, check RHS first (before invalidating LHS narrowing)
+        // and resolve LHS without flow narrowing so the underlying Var is updated.
+        let (lhs, rhs) = if is_assign_op {
+            let rhs = self.check(rhs_expr);
+            if let Some(decl) = self.extract_ref_decl(lhs_expr) {
+                self.flow_env.remove(&decl);
+            }
+            let lhs = self.check(lhs_expr);
+            (lhs, rhs)
+        } else {
+            let lhs = self.check(lhs_expr);
+            let rhs = self.check(rhs_expr);
+            (lhs, rhs)
+        };
 
         match op {
             ast::BinOp::Add | ast::BinOp::Sub | ast::BinOp::Mul | ast::BinOp::Div => {}
@@ -492,16 +539,39 @@ impl TypeChecker<'_> {
             }
         }
 
-        if op == ast::BinOp::Add
-            && let Ty::Value(lhs_val) = &lhs
-            && let Ty::Value(rhs_val) = &rhs
-            && let Value::Str(lhs_str) = &lhs_val.val
-            && let Value::Str(rhs_str) = &rhs_val.val
-        {
-            let mut combined = EcoString::with_capacity(lhs_str.len() + rhs_str.len());
-            combined.push_str(lhs_str.as_str());
-            combined.push_str(rhs_str.as_str());
-            return Ty::Value(InsTy::new(Value::Str(combined.into())));
+        if op == ast::BinOp::Add {
+            if let Ty::Value(lhs_val) = &lhs
+                && let Ty::Value(rhs_val) = &rhs
+                && let Value::Str(lhs_str) = &lhs_val.val
+                && let Value::Str(rhs_str) = &rhs_val.val
+            {
+                let mut combined = EcoString::with_capacity(lhs_str.len() + rhs_str.len());
+                combined.push_str(lhs_str.as_str());
+                combined.push_str(rhs_str.as_str());
+                return Ty::Value(InsTy::new(Value::Str(combined.into())));
+            }
+            // Dictionary extension `d1 + d2` -> merged `Dict` or `WithRecord`.
+            match (&lhs, &rhs) {
+                (Ty::Dict(l), Ty::Dict(r)) => {
+                    return Ty::Dict(l.merge_override(r));
+                }
+                (Ty::WithRecord(ext), Ty::Dict(r)) => {
+                    return Ty::WithRecord(RecordExtTy::new(
+                        ext.base.clone(),
+                        ext.fields.merge_override(r),
+                    ));
+                }
+                (_, Ty::Dict(r)) if lhs.is_dict() || matches!(&lhs, Ty::Var(_)) => {
+                    return Ty::WithRecord(RecordExtTy::new(lhs.into(), r.clone()));
+                }
+                (Ty::Tuple(a), Ty::Tuple(b)) if a.len() + b.len() <= 64 => {
+                    let mut elems = Vec::with_capacity(a.len() + b.len());
+                    elems.extend(a.iter().cloned());
+                    elems.extend(b.iter().cloned());
+                    return Ty::Tuple(elems.into());
+                }
+                _ => {}
+            }
         }
 
         Ty::Binary(TypeBinary::new(op, lhs, rhs))
@@ -520,6 +590,8 @@ impl TypeChecker<'_> {
             resultant: vec![base],
         };
         ty.select(&field, true, &mut worker);
+        let mut seen_res = FxHashSet::default();
+        worker.resultant.retain(|t| seen_res.insert(t.clone()));
         let res = Ty::from_types(worker.resultant.into_iter());
         self.info.witness_at_least(select_site, res.clone());
         res
@@ -564,9 +636,106 @@ impl TypeChecker<'_> {
                 call_site: apply.callee.span(),
                 call_raw_for_with: Some(callee.clone()),
                 resultant: vec![],
+                matched_any: false,
             };
-            callee.call(&args, true, &mut worker);
-            let res = Ty::from_types(worker.resultant.into_iter());
+            let scheme_hit = worker
+                .base
+                .resolve_callee_scheme(&callee)
+                .filter(|(decl, _)| {
+                    worker.base.solver.active_instantiations.len() < 3
+                        && !worker.base.solver.active_instantiations.contains(decl)
+                });
+            if let Some((fn_decl, scheme)) = scheme_hit {
+                // Instantiate the compact PolyScheme for sound polymorphic call
+                // checking and cross-file higher-order callback propagation.
+                worker
+                    .base
+                    .solver
+                    .active_instantiations
+                    .push(fn_decl.clone());
+                let fresh_sig = worker
+                    .base
+                    .instantiate_scheme(&scheme, worker.base.solver.current_level);
+                let mut poly_worker = ApplyTypeChecker {
+                    base: worker.base,
+                    call_site: Span::detached(),
+                    call_raw_for_with: Some(callee.clone()),
+                    resultant: vec![],
+                    matched_any: false,
+                };
+                fresh_sig.call(&args, true, &mut poly_worker);
+                poly_worker.base.solver.active_instantiations.pop();
+                worker.matched_any = poly_worker.matched_any;
+                worker.resultant = poly_worker.resultant;
+
+                // Preserve call-site witnessing on the original callee AND same-file
+                // caller flow into local helper parameters (without polluting the
+                // already-frozen PolyScheme).
+                let is_same_file = fn_decl
+                    .file_id()
+                    .is_some_and(|fid| Self::same_file_id(fid, worker.base.ei.fid));
+                if is_same_file {
+                    let mut local_worker = ApplyTypeChecker {
+                        base: worker.base,
+                        call_site: apply.callee.span(),
+                        call_raw_for_with: Some(callee.clone()),
+                        resultant: vec![],
+                        matched_any: false,
+                    };
+                    callee.call(&args, true, &mut local_worker);
+                } else {
+                    worker
+                        .base
+                        .info
+                        .witness_at_least(apply.callee.span(), callee.clone());
+                }
+            } else {
+                callee.call(&args, true, &mut worker);
+            }
+            let matched_any = worker.matched_any;
+            let mut resultant = worker.resultant;
+            // Higher-order call rule: when calling an unconstrained
+            // variable or live callback parameter `f(args)` (including a
+            // flow-narrowed one like `~none & f`), emit `f <: (args) => ret`
+            // so contravariant argument types flow into callbacks passed later.
+            let callee_var = match &callee {
+                Ty::Var(v) => Some(v),
+                Ty::Inter(items) => {
+                    let mut found = None;
+                    for item in items.iter() {
+                        if let Ty::Var(v) = item {
+                            if found.is_some() {
+                                found = None;
+                                break;
+                            }
+                            found = Some(v);
+                        }
+                    }
+                    found
+                }
+                _ => None,
+            };
+            if let Some(callee_var) = callee_var
+                && !matches!(callee_var.def.as_ref(), Decl::Func(..) | Decl::Module(..))
+                && (self.live_input_vars.contains(&callee_var.def)
+                    || (!matched_any
+                        && self.var_level(&callee_var.def) > 0
+                        && self
+                            .info
+                            .vars
+                            .get(&callee_var.def)
+                            .is_some_and(|b| b.bounds.bounds().read().lbs.is_empty())))
+            {
+                let ret = Ty::Var(self.fresh_var("ret", self.solver.current_level));
+                let call_sig = Ty::Func(args.as_ref().clone().with_body(ret.clone()).into());
+                self.constrain(&callee, &call_sig);
+                if !matched_any || resultant.is_empty() {
+                    resultant.push(ret);
+                }
+            }
+            let mut seen_res = FxHashSet::default();
+            resultant.retain(|t| seen_res.insert(t.clone()));
+            let res = Ty::from_types(resultant.into_iter());
             let res = self.materialize_tuple_spreads(res);
             self.info.witness_at_least(apply.span, res.clone());
             return res;
@@ -587,17 +756,29 @@ impl TypeChecker<'_> {
     }
 
     fn is_arguments_like(&self, ty: &Ty) -> bool {
+        self.is_arguments_like_rec(ty, &mut FxHashSet::default())
+    }
+
+    fn is_arguments_like_rec(&self, ty: &Ty, visited: &mut FxHashSet<DeclExpr>) -> bool {
         match ty {
             Ty::Args(_) | Ty::Builtin(BuiltinTy::Args) => true,
             Ty::Var(var) => {
+                if !visited.insert(var.def.clone()) {
+                    return false;
+                }
                 let Some(bounds) = self.info.vars.get(&var.def) else {
                     return false;
                 };
                 let lbs = bounds.bounds.bounds().read().lbs.clone();
-                lbs.iter().any(|lb| self.is_arguments_like(lb))
+                lbs.iter().any(|lb| self.is_arguments_like_rec(lb, visited))
             }
-            Ty::Let(bounds) => bounds.lbs.iter().any(|lb| self.is_arguments_like(lb)),
-            Ty::Union(types) => types.iter().any(|ty| self.is_arguments_like(ty)),
+            Ty::Let(bounds) => bounds
+                .lbs
+                .iter()
+                .any(|lb| self.is_arguments_like_rec(lb, visited)),
+            Ty::Union(types) => types
+                .iter()
+                .any(|ty| self.is_arguments_like_rec(ty, visited)),
             _ => false,
         }
     }
@@ -729,6 +910,7 @@ impl TypeChecker<'_> {
 
     fn check_func(&mut self, func: &Interned<FuncExpr>) -> Ty {
         let def_id = func.decl.clone();
+        let outer_level = self.solver.current_level;
         let var = Ty::Var(self.get_var(&def_id));
 
         let docstring = self.check_docstring(&def_id);
@@ -736,6 +918,7 @@ impl TypeChecker<'_> {
 
         crate::log_debug_ct!("check closure: {func:?} with docs {docstring:#?}");
 
+        self.solver.current_level = outer_level + 1;
         let (sig, defaults) = self.check_pattern_sig(Some(&def_id), &func.params, docstring);
         let input_bounds = self.snapshot_function_input_bounds(&sig);
         let input_defs = input_bounds
@@ -748,7 +931,9 @@ impl TypeChecker<'_> {
             self.live_input_vars.insert(def.clone());
         }
 
+        let saved_flow = std::mem::take(&mut self.flow_env);
         let body = Self::function_return_type(self.check(&func.body));
+        self.flow_env = saved_flow;
         let res_ty = if let Some(annotated) = &docstring.res_ty {
             self.constrain(&body, annotated);
             self.function_annotated_return_type(body, annotated)
@@ -761,6 +946,7 @@ impl TypeChecker<'_> {
         for def in input_defs {
             self.input_contract_bounds.remove(&def);
         }
+        self.solver.current_level = outer_level;
 
         // freeze the signature
         for inp in sig.inputs.iter() {
@@ -781,6 +967,9 @@ impl TypeChecker<'_> {
 
         self.constrain(&sig, &var);
         if matches!(func.decl.as_ref(), Decl::Func(..)) {
+            if outer_level == 0 {
+                self.info.scheme_roots.insert(def_id.clone(), sig);
+            }
             Ty::Builtin(BuiltinTy::None)
         } else {
             sig
@@ -799,15 +988,21 @@ impl TypeChecker<'_> {
         }
     }
 
-    fn function_annotated_return_type(&self, body: Ty, annotated: &Ty) -> Ty {
-        let body_is_open = matches!(
-            &body,
+    fn is_open_return_body(ty: &Ty) -> bool {
+        match ty {
             Ty::Any
-                | Ty::Builtin(
-                    BuiltinTy::None | BuiltinTy::FlowNone | BuiltinTy::Undef | BuiltinTy::Never,
-                )
-        );
-        if !body_is_open || !self.annotation_has_information(annotated) {
+            | Ty::Builtin(
+                BuiltinTy::None | BuiltinTy::FlowNone | BuiltinTy::Undef | BuiltinTy::Never,
+            ) => true,
+            Ty::If(if_ty) => {
+                Self::is_open_return_body(&if_ty.then) && Self::is_open_return_body(&if_ty.else_)
+            }
+            _ => false,
+        }
+    }
+
+    fn function_annotated_return_type(&self, body: Ty, annotated: &Ty) -> Ty {
+        if !Self::is_open_return_body(&body) || !self.annotation_has_information(annotated) {
             return body;
         }
 
@@ -928,6 +1123,7 @@ impl TypeChecker<'_> {
                 // call_site: set_rule.target().span(),
                 call_raw_for_with: Some(callee.clone()),
                 resultant: vec![],
+                matched_any: false,
             };
             callee.call(&args, true, &mut worker);
             return Ty::from_types(worker.resultant.into_iter());
@@ -946,6 +1142,13 @@ impl TypeChecker<'_> {
             .then(|| Ty::Var(self.get_var(&r.decl)));
         let of = of.or_else(|| r.root.as_ref().map(|of| self.check(of)));
         let of = of.or_else(|| r.term.clone());
+        let of = of.map(|ty| {
+            let key = match &ty {
+                Ty::Var(v) => v.def.clone(),
+                _ => r.decl.clone(),
+            };
+            self.narrow_var_ty(&key, ty)
+        });
         if let Some((s, of)) = s.zip(of.as_ref()) {
             self.info.witness_at_most(s, of.clone());
         }
@@ -990,11 +1193,23 @@ impl TypeChecker<'_> {
 
     fn check_conditional(&mut self, if_expr: &Interned<IfExpr>) -> Ty {
         let cond = self.check(&if_expr.cond);
+        let bn = self.extract_branch_narrowing(&if_expr.cond);
+        let mut saved_flow = self.flow_env.clone();
         let branch_live_input_vars = self.live_input_vars.clone();
+
+        self.apply_narrowing(bn.then_env);
         let then = self.check(&if_expr.then);
+        let then_flow = self.flow_env.clone();
         let then_live_input_vars = self.live_input_vars.clone();
+
+        self.flow_env = saved_flow.clone();
         self.live_input_vars = branch_live_input_vars;
+        self.apply_narrowing(bn.else_env);
         let else_ = self.check(&if_expr.else_);
+
+        // Drop any outer narrowings invalidated by assignments in either branch.
+        saved_flow.retain(|k, _| then_flow.contains_key(k) && self.flow_env.contains_key(k));
+        self.flow_env = saved_flow;
         // The current value can still be the input if either branch leaves it untouched.
         self.live_input_vars.extend(then_live_input_vars);
 
@@ -1062,6 +1277,24 @@ impl TypeChecker<'_> {
         // A loop body may execute zero times.
         self.live_input_vars.extend(loop_live_input_vars);
 
+        // Reverse container constraint: if `iter` is an open variable (not known
+        // to be a dictionary), propagate element constraints back as `iter <: Array<pattern>`.
+        if matches!(for_loop.pattern.as_ref(), Pattern::Simple(..))
+            && let Ty::Var(var) = &iter
+            && let Some(bounds) = self.info.vars.get(&var.def)
+        {
+            let is_dict_like = bounds
+                .bounds
+                .bounds()
+                .read()
+                .lbs
+                .iter()
+                .any(|lb| lb.is_dict());
+            if !is_dict_like {
+                self.constrain(&iter, &Ty::Array(pattern.clone().into()));
+            }
+        }
+
         Ty::Any
     }
 
@@ -1072,13 +1305,21 @@ impl TypeChecker<'_> {
     }
 
     fn tuple_iter_element_type(&self, elems: &[Ty]) -> Option<Ty> {
+        self.tuple_iter_element_type_rec(elems, &mut FxHashSet::default())
+    }
+
+    fn tuple_iter_element_type_rec(
+        &self,
+        elems: &[Ty],
+        visited: &mut FxHashSet<DeclExpr>,
+    ) -> Option<Ty> {
         let mut types = vec![];
 
         for elem in elems {
             if let Ty::Unary(unary) = elem
                 && unary.op == UnaryOp::Spread
             {
-                if let Some(elem) = self.spread_iter_element_type(&unary.lhs) {
+                if let Some(elem) = self.spread_iter_element_type_rec(&unary.lhs, visited) {
                     types.push(elem);
                 }
                 continue;
@@ -1090,21 +1331,28 @@ impl TypeChecker<'_> {
         (!types.is_empty()).then(|| Ty::from_types(types.into_iter()))
     }
 
-    fn spread_iter_element_type(&self, source: &Ty) -> Option<Ty> {
+    fn spread_iter_element_type_rec(
+        &self,
+        source: &Ty,
+        visited: &mut FxHashSet<DeclExpr>,
+    ) -> Option<Ty> {
         match source {
             Ty::Array(elem) => Some(elem.as_ref().clone()),
-            Ty::Tuple(elems) => self.tuple_iter_element_type(elems),
-            Ty::Args(args) => self.args_iter_element_type(args),
+            Ty::Tuple(elems) => self.tuple_iter_element_type_rec(elems, visited),
+            Ty::Args(args) => self.args_iter_element_type_rec(args, visited),
             Ty::Var(var) if self.is_arguments_like(source) => Some(Ty::Unary(TypeUnary::new(
                 UnaryOp::ElementOf,
                 Ty::Var(var.clone()),
             ))),
             Ty::Var(var) => {
+                if !visited.insert(var.def.clone()) {
+                    return None;
+                }
                 let bounds = self.info.vars.get(&var.def)?;
                 let lbs = bounds.bounds.bounds().read().lbs.clone();
                 let elems = lbs
                     .iter()
-                    .filter_map(|lb| self.spread_iter_element_type(lb))
+                    .filter_map(|lb| self.spread_iter_element_type_rec(lb, visited))
                     .collect::<Vec<_>>();
                 (!elems.is_empty()).then(|| Ty::from_types(elems.into_iter()))
             }
@@ -1112,7 +1360,7 @@ impl TypeChecker<'_> {
                 let elems = bounds
                     .lbs
                     .iter()
-                    .filter_map(|lb| self.spread_iter_element_type(lb))
+                    .filter_map(|lb| self.spread_iter_element_type_rec(lb, visited))
                     .collect::<Vec<_>>();
                 (!elems.is_empty()).then(|| Ty::from_types(elems.into_iter()))
             }
@@ -1123,10 +1371,14 @@ impl TypeChecker<'_> {
         }
     }
 
-    fn args_iter_element_type(&self, args: &ArgsTy) -> Option<Ty> {
+    fn args_iter_element_type_rec(
+        &self,
+        args: &ArgsTy,
+        visited: &mut FxHashSet<DeclExpr>,
+    ) -> Option<Ty> {
         let mut elems = args.positional_params().cloned().collect::<Vec<_>>();
         if let Some(rest) = args.rest_param()
-            && let Some(elem) = self.spread_iter_element_type(rest)
+            && let Some(elem) = self.spread_iter_element_type_rec(rest, visited)
         {
             elems.push(elem);
         }
