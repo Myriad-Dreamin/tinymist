@@ -2069,3 +2069,75 @@ mod type_check_stats_tests {
         });
     }
 }
+
+#[cfg(test)]
+mod context_type_tests {
+    use super::*;
+    use crate::ty::{Iface, IfaceCheckContext, IfaceChecker};
+
+    #[derive(BindTyCtx)]
+    #[bind(info)]
+    struct ContentIfaceProbe<'a> {
+        info: &'a TypeInfo,
+        saw_content: bool,
+    }
+
+    impl IfaceChecker for ContentIfaceProbe<'_> {
+        fn check(&mut self, iface: Iface, _ctx: &mut IfaceCheckContext, _pol: bool) -> Option<()> {
+            if matches!(iface, Iface::Type { val, .. } if *val == typst::foundations::Type::of::<typst::foundations::Content>())
+            {
+                self.saw_content = true;
+            }
+            Some(())
+        }
+    }
+
+    #[test]
+    fn context_preserves_operator_and_exposes_content_surface() {
+        let source = "#let styled(c) = context text(fill: c)[hi]\n#let val = context (1 + 2)\n";
+        crate::tests::run_with_sources(source, |verse, path| {
+            crate::tests::run_with_ctx(verse, path, &|ctx, path| {
+                let src = ctx.source_by_path(&path).unwrap();
+                let info = ctx.type_check(&src);
+                let var_ty = |name: &str, pol: bool| {
+                    let bounds = info
+                        .vars
+                        .values()
+                        .find(|v| v.name().as_ref() == name)
+                        .unwrap();
+                    info.simplify(bounds.as_type(), pol)
+                };
+
+                let val_ty = var_ty("val", true);
+                assert!(
+                    matches!(&val_ty, Ty::Unary(u) if u.op == UnaryOp::Context),
+                    "expected UnaryOp::Context to be preserved, got: {val_ty:?}"
+                );
+                assert_eq!(val_ty.describe().as_deref(), Some("content"));
+
+                let mut probe = ContentIfaceProbe {
+                    info: &info,
+                    saw_content: false,
+                };
+                val_ty.iface_surface(true, &mut probe);
+                assert!(
+                    probe.saw_content,
+                    "context value should expose content iface"
+                );
+
+                let Ty::Func(sig) = var_ty("styled", true) else {
+                    panic!("expected function signature for styled");
+                };
+                let body = sig.body.as_ref().expect("styled must have body");
+                assert!(matches!(body, Ty::Unary(u) if u.op == UnaryOp::Context));
+                assert_eq!(body.describe().as_deref(), Some("content"));
+                let param_ty = var_ty("c", false);
+                assert_ne!(
+                    param_ty,
+                    Ty::Any,
+                    "parameter constraint inside context body must still be inferred"
+                );
+            });
+        });
+    }
+}
