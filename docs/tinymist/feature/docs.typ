@@ -108,7 +108,7 @@ Explanation: The documentation of the module `foo` (`foo.typ`) is `"1"`. It is n
 A variable appears exactly before some let statement (the ast starting with `#let` or `let`). BNF Syntax:
 
 ```
-VAR_DOCSTRING_CONTENT ::= MARKUP { VAR_SUB_ANNOATATION } [ VAR_INIT_ANNOATATION ]
+VAR_DOCSTRING_CONTENT ::= MARKUP { VAR_SUB_ANNOTATION } [ VAR_INIT_ANNOTATION ]
 ```
 
 == Example 6
@@ -116,7 +116,7 @@ VAR_DOCSTRING_CONTENT ::= MARKUP { VAR_SUB_ANNOATATION } [ VAR_INIT_ANNOATATION 
 You can use an arrow `->` following a type annotation to mark the type of the _initializer expression_ of the let statement. The _initializer expression_ is the expression at the right side of the equal marker in the let statement. BNF Syntax:
 
 ```
-VAR_INIT_ANNOATATION ::= '-> ' TYPE_ANNOATATION
+VAR_INIT_ANNOTATION ::= '-> ' TYPE_ANNOTATION
 ```
 
 ```typ
@@ -138,7 +138,7 @@ Explanation: The docstring tells that the type of `{ /* code */ }` is `float`. T
 You can use a list item `- name (type): description` to document the related variable at the left side of the let statement. BNF Syntax:
 
 ```
-VAR_SUB_ANNOATATION ::= '- ' NAME '(' TYPE_ANNOATATION ')' ':' MARKUP
+VAR_SUB_ANNOTATION ::= '- ' NAME '(' TYPE_ANNOTATION ')' ':' MARKUP
 ```
 
 ```typ
@@ -194,7 +194,7 @@ The docstring tells that there is an associated example in the docstring. It wil
 A type annotation is a comma separated list containing types. BNF Syntax:
 
 ```
-TYPE_ANNOATATION ::= TYPE { ',' TYPE }
+TYPE_ANNOTATION ::= TYPE { ',' TYPE }
 ```
 
 Currently, only built-in types and the generic array type are supported in docstrings.
