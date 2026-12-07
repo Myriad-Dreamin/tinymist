@@ -1,9 +1,10 @@
 ---
 source: crates/tinymist-query/src/analysis.rs
+assertion_line: 381
 expression: result
 input_file: crates/tinymist-query/src/fixtures/type_check/op_type_of.typ
 ---
-"f" = (@x) => Type(none)
+"f" = (@x) => None
 "x" = Type(int)
 =====
 5..6 -> @f

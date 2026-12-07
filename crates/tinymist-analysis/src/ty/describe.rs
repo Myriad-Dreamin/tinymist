@@ -230,6 +230,7 @@ impl TypeDescriber {
             Ty::Pattern(..) => {
                 return "pattern".into();
             }
+            Ty::Unary(un) if un.op == crate::syntax::UnaryOp::Context => return "content".into(),
             Ty::Select(..) | Ty::Unary(..) | Ty::Binary(..) | Ty::If(..) => return "any".into(),
         }
 

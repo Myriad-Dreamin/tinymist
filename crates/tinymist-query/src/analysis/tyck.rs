@@ -122,11 +122,6 @@ impl TypeEnv {
             return self.results;
         }
 
-        for fid in members {
-            let guard = self.ctx.query_stat(*fid, "type_check");
-            guard.miss();
-        }
-
         // This mirrors dependency-first DFS while remaining independent of
         // which worker requested the component. Every member writes to the
         // same pre-created component variables, and no member reads another
@@ -137,6 +132,8 @@ impl TypeEnv {
                 .get(fid)
                 .unwrap_or_else(|| panic!("component expression batch is missing {fid:?}"))
                 .clone();
+            let guard = self.ctx.query_stat(*fid, "type_check");
+            guard.miss();
             let type_info = type_check(ei, &mut self);
             self.results.insert(*fid, type_info);
         }
@@ -1798,12 +1795,26 @@ impl Joiner {
     }
 
     fn is_none_like(ty: &Ty) -> bool {
-        matches!(
-            ty,
+        use typst::foundations::{NoneValue, Type, Value};
+        match ty {
             Ty::Builtin(
-                BuiltinTy::Space | BuiltinTy::None | BuiltinTy::Clause | BuiltinTy::FlowNone
-            )
-        )
+                BuiltinTy::Space | BuiltinTy::None | BuiltinTy::Clause | BuiltinTy::FlowNone,
+            ) => true,
+            Ty::Builtin(BuiltinTy::Type(ty)) => *ty == Type::of::<NoneValue>(),
+            Ty::Value(v) => matches!(v.val, Value::None),
+            _ => false,
+        }
+    }
+
+    fn is_content_like(ty: &Ty) -> bool {
+        use typst::foundations::{Content, Type, Value};
+        match ty {
+            Ty::Builtin(BuiltinTy::Content(..)) => true,
+            Ty::Builtin(BuiltinTy::Type(ty)) => *ty == Type::of::<Content>(),
+            Ty::Value(v) => matches!(v.val, Value::Content(..)),
+            Ty::Unary(un) if un.op == UnaryOp::Context => true,
+            _ => false,
+        }
     }
 
     fn split_control(child: Ty) -> ControlSplit {
@@ -1882,10 +1893,12 @@ impl Joiner {
         if matches!(self.definite, Ty::Any) && !matches!(child, Ty::Any) {
             self.definite = Ty::Builtin(BuiltinTy::None);
         }
+        if Self::is_content_like(&self.definite) && Self::is_content_like(&child) {
+            self.definite = Ty::Builtin(BuiltinTy::Content(None));
+            return;
+        }
 
         match (child, &self.definite) {
-            (Ty::Builtin(BuiltinTy::Space | BuiltinTy::None), _) => {}
-            (Ty::Builtin(BuiltinTy::Clause | BuiltinTy::FlowNone), _) => {}
             (Ty::Any, _) => self.definite = Ty::Any,
             (Ty::Var(var), _) => self.possibles.push(Ty::Var(var)),
             // todo: check possibles
@@ -2022,5 +2035,165 @@ mod function_resultant_closer_tests {
 
         assert_eq!(items.as_ref(), &[expected.clone(), scoped, expected]);
         assert_eq!(closer.visited, 2);
+    }
+}
+
+#[cfg(test)]
+mod type_check_stats_tests {
+    use typst::syntax::Source;
+
+    #[test]
+    fn type_check_stats_measure_work_across_imports() {
+        let sources = concat!(
+            "// path: tyck-stats/dep.typ\n",
+            "#let f(x) = (x, 1)\n",
+            "-----\n",
+            "// path: tyck-stats/main.typ\n",
+            "#import \"dep.typ\": f\n",
+            "#let y = f(1)\n",
+        );
+
+        crate::tests::run_with_sources(sources, |verse, path| {
+            crate::tests::run_with_ctx(verse, path, &|ctx, path| {
+                let shared = ctx.shared_();
+                let main_src = shared.source_by_path(&path).unwrap();
+                let dep_src = shared
+                    .source_by_path(&path.parent().unwrap().join("dep.typ"))
+                    .unwrap();
+
+                shared.type_check(&main_src);
+                shared.type_check(&main_src);
+
+                let stats = ctx.shared().analysis.report_query_stats_json();
+                let stat_of = |file: Option<String>| {
+                    stats
+                        .iter()
+                        .find(|e| e.query == "type_check" && e.file == file)
+                        .cloned()
+                        .unwrap()
+                };
+                let key = |src: &Source| format!("{:?}", src.id()).replace('\\', "/");
+                let main_stat = stat_of(Some(key(&main_src)));
+                let dep_stat = stat_of(Some(key(&dep_src)));
+                let total_stat = stat_of(None);
+
+                assert_eq!((main_stat.count, main_stat.missing), (1, 1));
+                assert_eq!((dep_stat.count, dep_stat.missing), (1, 1));
+                assert_eq!(total_stat.count, 2);
+                assert!(main_stat.total_ms >= dep_stat.total_ms);
+            });
+        });
+    }
+}
+
+#[cfg(test)]
+mod context_type_tests {
+    use super::*;
+    use crate::ty::{Iface, IfaceCheckContext, IfaceChecker};
+
+    #[derive(BindTyCtx)]
+    #[bind(info)]
+    struct ContentIfaceProbe<'a> {
+        info: &'a TypeInfo,
+        saw_content: bool,
+    }
+
+    impl IfaceChecker for ContentIfaceProbe<'_> {
+        fn check(&mut self, iface: Iface, _ctx: &mut IfaceCheckContext, _pol: bool) -> Option<()> {
+            if matches!(iface, Iface::Type { val, .. } if *val == typst::foundations::Type::of::<typst::foundations::Content>())
+            {
+                self.saw_content = true;
+            }
+            Some(())
+        }
+    }
+
+    #[test]
+    fn context_preserves_operator_and_exposes_content_surface() {
+        let source = "#let styled(c) = context text(fill: c)[hi]\n#let val = context (1 + 2)\n";
+        crate::tests::run_with_sources(source, |verse, path| {
+            crate::tests::run_with_ctx(verse, path, &|ctx, path| {
+                let src = ctx.source_by_path(&path).unwrap();
+                let info = ctx.type_check(&src);
+                let var_ty = |name: &str, pol: bool| {
+                    let bounds = info
+                        .vars
+                        .values()
+                        .find(|v| v.name().as_ref() == name)
+                        .unwrap();
+                    info.simplify(bounds.as_type(), pol)
+                };
+
+                let val_ty = var_ty("val", true);
+                assert!(
+                    matches!(&val_ty, Ty::Unary(u) if u.op == UnaryOp::Context),
+                    "expected UnaryOp::Context to be preserved, got: {val_ty:?}"
+                );
+                assert_eq!(val_ty.describe().as_deref(), Some("content"));
+
+                let mut probe = ContentIfaceProbe {
+                    info: &info,
+                    saw_content: false,
+                };
+                val_ty.iface_surface(true, &mut probe);
+                assert!(
+                    probe.saw_content,
+                    "context value should expose content iface"
+                );
+
+                let Ty::Func(sig) = var_ty("styled", true) else {
+                    panic!("expected function signature for styled");
+                };
+                let body = sig.body.as_ref().expect("styled must have body");
+                assert!(matches!(body, Ty::Unary(u) if u.op == UnaryOp::Context));
+                assert_eq!(body.describe().as_deref(), Some("content"));
+                let param_ty = var_ty("c", false);
+                assert_ne!(
+                    param_ty,
+                    Ty::Any,
+                    "parameter constraint inside context body must still be inferred"
+                );
+            });
+        });
+    }
+}
+
+#[cfg(test)]
+mod block_join_tests {
+    use super::*;
+
+    #[test]
+    fn block_preserves_return_after_void_and_local_func_and_joins_content() {
+        let source = concat!(
+            "#let after-assert(x) = { assert(x != none); (x,) }\n",
+            "#let after-insert(..a) = { let d = a.named(); if true { d.insert(\"k\", 1) }; [ok] }\n",
+            "#let after-local-fn(x) = { let helper(v) = (v,); helper(x) }\n",
+            "#let two-content() = { [alpha]; [beta] }\n",
+        );
+        crate::tests::run_with_sources(source, |verse, path| {
+            crate::tests::run_with_ctx(verse, path, &|ctx, path| {
+                let src = ctx.source_by_path(&path).unwrap();
+                let info = ctx.type_check(&src);
+                let ret_of = |name: &str| {
+                    let bounds = info
+                        .vars
+                        .values()
+                        .find(|v| v.name().as_ref() == name)
+                        .unwrap();
+                    let Ty::Func(sig) = info.simplify(bounds.as_type(), true) else {
+                        panic!("expected func for {name}");
+                    };
+                    sig.body.clone().unwrap()
+                };
+
+                assert!(matches!(ret_of("after-assert"), Ty::Tuple(_)));
+                assert!(matches!(
+                    ret_of("after-insert"),
+                    Ty::Builtin(BuiltinTy::Content(_))
+                ));
+                assert!(matches!(ret_of("after-local-fn"), Ty::Tuple(_)));
+                assert_eq!(ret_of("two-content"), Ty::Builtin(BuiltinTy::Content(None)));
+            });
+        });
     }
 }

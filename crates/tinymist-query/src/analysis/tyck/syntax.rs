@@ -780,7 +780,11 @@ impl TypeChecker<'_> {
         };
 
         self.constrain(&sig, &var);
-        sig
+        if matches!(func.decl.as_ref(), Decl::Func(..)) {
+            Ty::Builtin(BuiltinTy::None)
+        } else {
+            sig
+        }
     }
 
     fn function_return_type(ty: Ty) -> Ty {
