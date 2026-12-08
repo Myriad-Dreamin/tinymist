@@ -187,7 +187,7 @@ impl tinymist_preview::CompileView for PreviewCompileView {
         let source = world.source(span.id()?).ok()?;
         let mut range = source.find(span)?.range();
         if let Some(off) = offset {
-            if off < range.len() {
+            if off <= range.len() {
                 range.start += off;
             }
         }
@@ -199,5 +199,40 @@ impl tinymist_preview::CompileView for PreviewCompileView {
             start: resolve_off(&source, range.start),
             end: resolve_off(&source, range.end),
         })
+    }
+}
+
+#[cfg(all(test, feature = "system"))]
+mod tests {
+    use clap::Parser;
+    use tinymist_preview::CompileView;
+
+    use super::*;
+    use crate::project::{CompileOnceArgs, WorldProvider};
+    use crate::world::base::{CompileSnapshot, WorldComputeGraph};
+
+    #[test]
+    fn test_resolve_span_at_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("main.typ");
+        let text = "hello";
+        std::fs::write(&path, text).unwrap();
+
+        let args = CompileOnceArgs::parse_from(["tinymist", path.to_str().unwrap()]);
+        let universe = args.resolve().unwrap();
+        let world = universe.snapshot();
+        let source = world.source(world.main()).unwrap();
+        let span = LinkedNode::new(source.root())
+            .children()
+            .find(|node| node.kind() == SyntaxKind::Text)
+            .unwrap()
+            .span();
+        let graph = WorldComputeGraph::new(CompileSnapshot::from_world(world));
+        let view = PreviewCompileView {
+            art: LspCompiledArtifact::from_graph(graph, false),
+        };
+
+        let jump = view.resolve_span(span, Some(text.len())).unwrap();
+        assert_eq!(jump.start, Some((0, text.len())));
     }
 }
