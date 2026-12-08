@@ -185,12 +185,7 @@ impl tinymist_preview::CompileView for PreviewCompileView {
         };
 
         let source = world.source(span.id()?).ok()?;
-        let mut range = source.find(span)?.range();
-        if let Some(off) = offset {
-            if off <= range.len() {
-                range.start += off;
-            }
-        }
+        let range = source_range(&source, span, offset)?;
 
         // todo: resolve untitled uri.
         let filepath = world.path_for_id(span.id()?).ok()?.to_err().ok()?;
@@ -202,37 +197,30 @@ impl tinymist_preview::CompileView for PreviewCompileView {
     }
 }
 
-#[cfg(all(test, feature = "system"))]
-mod tests {
-    use clap::Parser;
-    use tinymist_preview::CompileView;
+fn source_range(
+    source: &Source,
+    span: Span,
+    offset: Option<usize>,
+) -> Option<std::ops::Range<usize>> {
+    let mut range = source.find(span)?.range();
+    if let Some(off) = offset {
+        if off <= range.len() {
+            range.start += off;
+        }
+    }
+    Some(range)
+}
 
+#[cfg(test)]
+mod tests {
     use super::*;
-    use crate::project::{CompileOnceArgs, WorldProvider};
-    use crate::world::base::{CompileSnapshot, WorldComputeGraph};
 
     #[test]
     fn test_resolve_span_at_end() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("main.typ");
-        let text = "hello";
-        std::fs::write(&path, text).unwrap();
-
-        let args = CompileOnceArgs::parse_from(["tinymist", path.to_str().unwrap()]);
-        let universe = args.resolve().unwrap();
-        let world = universe.snapshot();
-        let source = world.source(world.main()).unwrap();
-        let span = LinkedNode::new(source.root())
-            .children()
-            .find(|node| node.kind() == SyntaxKind::Text)
-            .unwrap()
-            .span();
-        let graph = WorldComputeGraph::new(CompileSnapshot::from_world(world));
-        let view = PreviewCompileView {
-            art: LspCompiledArtifact::from_graph(graph, false),
-        };
-
-        let jump = view.resolve_span(span, Some(text.len())).unwrap();
-        assert_eq!(jump.start, Some((0, text.len())));
+        let source = Source::detached("hello");
+        assert_eq!(
+            source_range(&source, source.root().span(), Some(5)),
+            Some(5..5)
+        );
     }
 }
