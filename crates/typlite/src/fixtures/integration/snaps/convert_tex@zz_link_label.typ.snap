@@ -1,0 +1,18 @@
+---
+source: crates/typlite/src/tests.rs
+expression: "conv(world, ConvKind::LaTeX)"
+input_file: crates/typlite/src/fixtures/integration/zz_link_label.typ
+---
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+  </head>
+  <body><m1document><m1heading id="intro" level="1"><span style="display: inline-block">Intro</span></m1heading><m1parbreak></m1parbreak><span><m1link dest="#intro">Jump to intro</m1link></span></m1document></body>
+</html>
+
+=====
+\section{Intro}
+
+\href{#intro}{Jump to intro}
