@@ -10,6 +10,12 @@ The changelog lines unspecified with authors are all written by the @Myriad-Drea
 - [CHANGELOG-2025.md](https://github.com/Myriad-Dreamin/tinymist/blob/main/CHANGELOG/CHANGELOG-2025.md)
 - [CHANGELOG-2024.md](https://github.com/Myriad-Dreamin/tinymist/blob/main/CHANGELOG/CHANGELOG-2024.md)
 
+## Unreleased
+
+### Formatting
+
+* Bumped typstyle to v0.15.4 by @QuadnucYard in https://github.com/Myriad-Dreamin/tinymist/pull/2804.
+
 ## v0.15.14 - [2026-12-04]
 
 ### Server
