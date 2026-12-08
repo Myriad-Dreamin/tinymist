@@ -1,0 +1,6 @@
+---
+source: crates/typlite/src/tests.rs
+expression: hash
+input_file: crates/typlite/src/fixtures/integration/zz_link_label.typ
+---
+siphash128_13:1e5f68003c8fed420a30924abb2fc0cd

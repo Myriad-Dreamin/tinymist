@@ -36,7 +36,7 @@
   "span",
   html.elem(
     "m1link",
-    attrs: (dest: dest),
+    attrs: (dest: if type(dest) == label { "#" + str(dest) } else { dest }),
     body,
   ),
 )
