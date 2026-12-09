@@ -18,6 +18,24 @@ impl TypeCompletionWorker<'_, '_, '_, '_> {
         self.base.snippet_completion(label, apply, detail);
     }
 
+    /// Projects bounded [`ValueHints`] coherently against `infer_type` and
+    /// emits completion candidates for all surviving literal values.
+    #[allow(dead_code)]
+    pub fn complete_projected_hints(
+        &mut self,
+        infer_type: &Ty,
+        hints: &crate::ty::ValueHints,
+        docs: Option<&str>,
+    ) {
+        for ins in hints.project(infer_type) {
+            let val_ty = Ty::Value(ins.clone());
+            if (self.filter)(&val_ty) {
+                let hint_docs = ins.syntax.as_ref().map(|s| s.doc.as_ref()).or(docs);
+                self.base.value_completion(None, &ins.val, true, hint_docs);
+            }
+        }
+    }
+
     pub fn type_completion(&mut self, infer_type: &Ty, docs: Option<&str>) -> Option<()> {
         // Prevent duplicate completions from appearing.
         if !self.base.worker.seen_types.insert(infer_type.clone()) {
@@ -36,12 +54,26 @@ impl TypeCompletionWorker<'_, '_, '_, '_> {
             Ty::Var(_) => return None,
             Ty::Unary(_) => return None,
             Ty::Binary(_) => return None,
-            Ty::If(_) => return None,
+            Ty::If(if_ty) => {
+                self.type_completion(&if_ty.then, docs);
+                self.type_completion(&if_ty.else_, docs);
+            }
             Ty::Union(u) => {
                 for info in u.as_ref() {
                     self.type_completion(info, docs);
                 }
             }
+            Ty::Inter(u) => {
+                let norm = crate::ty::dnf::normalize_boolean(infer_type);
+                if norm != *infer_type {
+                    self.type_completion(&norm, docs);
+                } else {
+                    for info in u.as_ref() {
+                        self.type_completion(info, docs);
+                    }
+                }
+            }
+            Ty::Neg(_) => return None,
             Ty::Let(bounds) => {
                 for ut in bounds.ubs.iter() {
                     self.type_completion(ut, docs);
@@ -56,7 +88,7 @@ impl TypeCompletionWorker<'_, '_, '_, '_> {
                 }
                 self.snippet_completion("()", "(${})", "An array.");
             }
-            Ty::Dict(..) => {
+            Ty::Dict(..) | Ty::WithRecord(..) => {
                 if !(self.filter)(infer_type) {
                     return None;
                 }

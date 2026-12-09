@@ -1,6 +1,5 @@
 ---
 source: crates/tinymist-query/src/analysis.rs
-assertion_line: 381
 expression: result
 input_file: crates/tinymist-query/src/fixtures/type_check/mutation_methods.typ
 ---
@@ -18,9 +17,9 @@ input_file: crates/tinymist-query/src/fixtures/type_check/mutation_methods.typ
 "" = (@g) => @v"g".kind
 "g" = Any
 "push-dict-loop-if" = () => Type(array)
-"guides" = Array<IfTy { cond: true, then: Undef, else_: {"kind": "other"} }>
+"guides" = Array<IfTy { cond: true, then: {"kind": "swatch", "levels": Type(array)}, else_: {"kind": "other"} }>
 "first" = true
-"g" = IfTy { cond: true, then: Undef, else_: {"kind": "other"} }
+"g" = IfTy { cond: true, then: {"kind": "swatch", "levels": Type(array)}, else_: {"kind": "other"} }
 "levels" = Type(array)
 "" = (@g) => @v"g".kind
 "g" = Any

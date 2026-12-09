@@ -14,29 +14,29 @@ input_file: crates/tinymist-query/src/fixtures/type_check/scope_deferred_apply.t
 "fill" = (@d) => @d
 "d" = {}
 "entry" = {}
-"m" = () => {}
-"complete" = (@key, @definitions) => @definitions
+"m" = () => {"long": Any}
+"complete" = (@key, @definitions) => ((Type(array) & @definitions) | (Type(module) & @definitions) | (Type(str) & @definitions) | (@definitions & {"long": Any}))
 "key" = Type(str)
 "definitions" = {}
 "entry" = {}
-"n" = () => {}
-"complete" = (@key, @definitions) => @definitions
+"n" = () => {"long": Any}
+"complete" = (@key, @definitions) => ((Type(array) & @definitions) | (Type(module) & @definitions) | (Type(str) & @definitions) | (@definitions & {"long": Any}))
 "key" = Type(str)
 "definitions" = {}
 "entry" = {}
-"top-complete" = (@key, @definitions) => @definitions
+"top-complete" = (@key, @definitions) => ((Type(array) & @definitions) | (Type(module) & @definitions) | (Type(str) & @definitions) | (@definitions & {"long": Any}))
 "key" = Type(str)
 "definitions" = {}
-"p" = (@definitions) => {}
+"p" = (@definitions) => {"long": Any}
 "definitions" = Any
 "entry" = {}
-"q" = (@definitions) => {}
+"q" = (@definitions) => {"long": Any}
 "definitions" = Any
 "entry" = {}
-"r" = (@definitions) => {}
+"r" = (@definitions) => Undef
 "definitions" = ( ⪰ Type(array) | Type(dictionary) | Type(str))
 "entry" = {}
-"n_defs" = ( ⪰ 0 | (Type(int) | Type(int)))
+"n_defs" = ( ⪰ Type(int) | 0)
 "key" = Any
 "def" = Any
 "key" = Any
@@ -76,16 +76,16 @@ input_file: crates/tinymist-query/src/fixtures/type_check/scope_deferred_apply.t
 338..349 -> @definitions
 358..363 -> Func(panic)
 358..368 -> Never
-397..408 -> @definitions
-417..428 -> @definitions
-417..435 -> @v"definitions".insert
-417..449 -> Any
+397..408 -> ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions)
+417..428 -> ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions)
+417..435 -> (Func(insert) | (Func(insert) | ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions).insert))
+417..449 -> Type(none)
 445..448 -> @key
-460..471 -> @definitions
+460..471 -> ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions)
 482..487 -> @entry
 490..493 -> {}
 503..511 -> @complete
-503..523 -> @entry
+503..523 -> ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @entry)
 517..522 -> @entry
 532..533 -> @n
 546..554 -> @complete
@@ -94,23 +94,23 @@ input_file: crates/tinymist-query/src/fixtures/type_check/scope_deferred_apply.t
 598..609 -> @definitions
 618..623 -> Func(panic)
 618..628 -> Never
-657..668 -> @definitions
-677..688 -> @definitions
-677..695 -> @v"definitions".insert
-677..709 -> Any
+657..668 -> ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions)
+677..688 -> ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions)
+677..695 -> (Func(insert) | (Func(insert) | ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions).insert))
+677..709 -> Type(none)
 705..708 -> @key
-741..752 -> @definitions
-761..772 -> @definitions
-761..779 -> @v"definitions".insert
-761..821 -> Any
-794..805 -> @definitions
-794..808 -> @v"definitions".at
-794..817 -> @v"definitions".short
-832..843 -> @definitions
+741..752 -> ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions)
+761..772 -> ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions)
+761..779 -> (Func(insert) | (Func(insert) | ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions).insert))
+761..821 -> Type(none)
+794..805 -> ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions)
+794..808 -> (Func(at) | Func(at) | ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions).at)
+794..817 -> ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions).short
+832..843 -> ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions)
 854..859 -> @entry
 862..865 -> {}
 875..883 -> @complete
-875..895 -> @entry
+875..895 -> ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @entry)
 889..894 -> @entry
 904..916 -> @top-complete
 917..920 -> @key
@@ -118,39 +118,39 @@ input_file: crates/tinymist-query/src/fixtures/type_check/scope_deferred_apply.t
 958..969 -> @definitions
 976..981 -> Func(panic)
 976..986 -> Never
-1011..1022 -> @definitions
-1029..1040 -> @definitions
-1029..1047 -> @v"definitions".insert
-1029..1061 -> Any
+1011..1022 -> ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions)
+1029..1040 -> ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions)
+1029..1047 -> (Func(insert) | (Func(insert) | ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions).insert))
+1029..1061 -> Type(none)
 1057..1060 -> @key
-1089..1100 -> @definitions
-1107..1118 -> @definitions
-1107..1125 -> @v"definitions".insert
-1107..1167 -> Any
-1140..1151 -> @definitions
-1140..1154 -> @v"definitions".at
-1140..1163 -> @v"definitions".short
-1194..1205 -> @definitions
-1212..1223 -> @definitions
-1212..1230 -> @v"definitions".insert
-1212..1270 -> Any
-1244..1255 -> @definitions
-1244..1258 -> @v"definitions".at
-1244..1266 -> @v"definitions".long
-1277..1288 -> @definitions
+1089..1100 -> ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions)
+1107..1118 -> ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions)
+1107..1125 -> (Func(insert) | (Func(insert) | ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions).insert))
+1107..1167 -> Type(none)
+1140..1151 -> ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions)
+1140..1154 -> (Func(at) | Func(at) | ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions).at)
+1140..1163 -> ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions).short
+1194..1205 -> ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions)
+1212..1223 -> ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions)
+1212..1230 -> (Func(insert) | (Func(insert) | ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions).insert))
+1212..1270 -> Type(none)
+1244..1255 -> ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions)
+1244..1258 -> (Func(at) | Func(at) | ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions).at)
+1244..1266 -> ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions).long
+1277..1288 -> ((Type(array) | Type(module) | Type(str) | {"long": Any}) & @definitions)
 1297..1298 -> @p
 1299..1310 -> @definitions
 1322..1327 -> @entry
 1330..1333 -> {}
 1343..1355 -> @top-complete
-1343..1367 -> @entry
+1343..1367 -> ((Type(array) & @entry) | (Type(module) & @entry) | (Type(str) & @entry) | (@entry & {"long": Any}))
 1361..1366 -> @entry
 1376..1377 -> @q
 1378..1389 -> @definitions
 1401..1406 -> @entry
 1409..1412 -> {}
 1415..1427 -> @top-complete
-1415..1439 -> @entry
+1415..1439 -> ((Type(array) & @entry) | (Type(module) & @entry) | (Type(str) & @entry) | (@entry & {"long": Any}))
 1433..1438 -> @entry
 1448..1449 -> @r
 1450..1461 -> @definitions
@@ -163,15 +163,15 @@ input_file: crates/tinymist-query/src/fixtures/type_check/scope_deferred_apply.t
 1521..1526 -> @entry
 1521..1533 -> @v"entry".insert
 1521..1554 -> Any
-1542..1553 -> @definitions
+1542..1553 -> (Type(str) & @definitions)
 1567..1571 -> Type(type)
-1567..1584 -> (Type(type) | TypeUnary { lhs: @definitions, op: TypeOf })
-1572..1583 -> @definitions
+1567..1584 -> (Type(type) | TypeUnary { lhs: (~Type(str) & @definitions), op: TypeOf })
+1572..1583 -> (~Type(str) & @definitions)
 1588..1593 -> Type(array)
 1604..1610 -> @n_defs
-1613..1624 -> @definitions
-1613..1628 -> (Func(len) | Func(len) | (Func(len) | Func(len) | @v"definitions".len))
-1613..1630 -> (Type(int) | Type(int))
+1613..1624 -> (Type(array) & @definitions)
+1613..1628 -> (Func(len) | Func(len) | (Func(len) | Func(len) | (Type(array) & @definitions).len))
+1613..1630 -> Type(int)
 1638..1644 -> @n_defs
 1658..1663 -> Func(panic)
 1658..1668 -> Never
@@ -183,22 +183,22 @@ input_file: crates/tinymist-query/src/fixtures/type_check/scope_deferred_apply.t
 1741..1760 -> ("long", "long-pl", )
 1741..1764 -> (Func(zip) | (Func(zip) | ("long", "long-pl", ).zip))
 1741..1777 -> Type(array)
-1765..1776 -> @definitions
+1765..1776 -> (Type(array) & @definitions)
 1786..1791 -> @entry
 1786..1798 -> @v"entry".insert
 1786..1808 -> Any
 1799..1802 -> @key
 1804..1807 -> @def
 1827..1831 -> Type(type)
-1827..1844 -> (Type(type) | TypeUnary { lhs: @definitions, op: TypeOf })
-1832..1843 -> @definitions
+1827..1844 -> (Type(type) | TypeUnary { lhs: (~Type(array) & ~Type(str) & @definitions), op: TypeOf })
+1832..1843 -> (~Type(array) & ~Type(str) & @definitions)
 1848..1858 -> Type(dictionary)
-1882..1893 -> @definitions
+1882..1893 -> (Type(dictionary) & @definitions)
 1902..1907 -> Func(panic)
 1902..1912 -> Never
 1928..1931 -> @key
 1933..1936 -> @def
-1941..1952 -> @definitions
+1941..1952 -> (@definitions & {"long": Any})
 1964..1967 -> @key
 1971..2011 -> ("short", "short-pl", "long", "long-pl", )
 2022..2027 -> @entry
@@ -211,5 +211,5 @@ input_file: crates/tinymist-query/src/fixtures/type_check/scope_deferred_apply.t
 2108..2113 -> Func(panic)
 2108..2118 -> Never
 2125..2137 -> @top-complete
-2125..2149 -> @entry
+2125..2149 -> ((Type(array) & @entry) | (Type(module) & @entry) | (Type(str) & @entry) | (@entry & {"long": Any}))
 2143..2148 -> @entry
