@@ -71,6 +71,13 @@
   max-height: 100vh;
 }
 
+/* Slide mode centers #typst-app via translateY((viewport - slide) / 2).
+   Keeping min-height: 100% pushes the bottom edge past 100vh and causes
+   unintended scrolling between center and top (#2483). */
+#typst-container.mode-slide #typst-app {
+  min-height: 0;
+}
+
 #typst-container.mode-slide #typst-container-top {
   height: 35px;
   position: absolute;
