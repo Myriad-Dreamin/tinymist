@@ -35,6 +35,49 @@ fn convert_docs() {
 }
 
 #[test]
+fn internal_links_footnotes_and_citations() {
+    let cases = [
+        (
+            "footnote",
+            "This has a footnote#footnote[This is the footnote content.]\\.\n",
+            "This is the footnote content.",
+        ),
+        (
+            "internal_link",
+            "= Introduction\n\n#link(<conclusion>)[Jump to conclusion]\n\n= Conclusion <conclusion>\n\nThis is the conclusion.\n",
+            "[Jump to conclusion](#conclusion)",
+        ),
+        (
+            "citation",
+            "/// path: refs.bib\n@article{example2025,\n  author = {Doe, Jane},\n  title = {Example Paper},\n  year = {2025}\n}\n-----\nThis includes a citation @example2025.\n\n#bibliography(\"refs.bib\", style: \"apa\")\n",
+            "Example Paper",
+        ),
+        (
+            "prose_citation",
+            "/// path: refs.bib\n@article{example2025,\n  author = {Doe, Jane},\n  title = {Example Paper},\n  year = {2025}\n}\n-----\nAs #cite(<example2025>, form: \"prose\") demonstrated...\n\n#bibliography(\"refs.bib\", style: \"apa\")\n",
+            "Example Paper",
+        ),
+    ];
+
+    for (name, source, expected) in cases {
+        tinymist_tests::run_with_sources(source, |verse, _path| {
+            let world = Arc::new(verse.snapshot());
+            let converter = Typlite::new(world);
+            let doc = converter
+                .convert_doc(Format::Md)
+                .unwrap_or_else(|err| panic!("case {name} convert_doc failed: {err}"));
+            let md = doc
+                .to_md_string()
+                .unwrap_or_else(|err| panic!("case {name} to_md_string failed: {err}"));
+            assert!(
+                md.contains(expected),
+                "case {name} expected {expected:?} in markdown output:\n{md}"
+            );
+        });
+    }
+}
+
+#[test]
 #[cfg(feature = "docx")]
 fn test_docx_generation() {
     snapshot_testing("integration", &|world, _path| {

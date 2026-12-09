@@ -38,6 +38,7 @@ pub mod md_attr {
 
 #[derive(TypliteAttr, Default)]
 pub struct IdocAttr {
+    pub id: EcoString,
     pub src: EcoString,
     pub mode: EcoString,
 }
@@ -63,6 +64,7 @@ pub struct FigureAttr {
 
 #[derive(TypliteAttr, Default)]
 pub struct LinkAttr {
+    pub id: EcoString,
     pub dest: EcoString,
 }
 
@@ -76,16 +78,19 @@ pub struct RawAttr {
 
 #[derive(TypliteAttr, Default)]
 pub struct ListItemAttr {
+    pub id: EcoString,
     pub value: Option<u32>,
 }
 
 #[derive(TypliteAttr, Default)]
 pub struct AlertsAttr {
+    pub id: EcoString,
     pub class: EcoString,
 }
 
 #[derive(TypliteAttr, Default)]
 pub struct VerbatimAttr {
+    pub id: EcoString,
     pub block: bool,
     pub src: EcoString,
 }

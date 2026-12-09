@@ -32,14 +32,27 @@
     html.elem("span", body)
   }
 }
-#let md-link(dest: none, body) = html.elem(
-  "span",
+#let md-link(dest: none, body) = if type(dest) == str {
   html.elem(
-    "m1link",
-    attrs: (dest: dest),
-    body,
-  ),
-)
+    "span",
+    html.elem(
+      "m1link",
+      attrs: (dest: dest),
+      body,
+    ),
+  )
+} else if type(dest) == label {
+  html.elem(
+    "span",
+    html.elem(
+      "m1link",
+      attrs: (dest: "#" + str(dest)),
+      body,
+    ),
+  )
+} else {
+  body
+}
 #let md-label(dest: none, body) = html.elem(
   "m1label",
   attrs: (dest: dest),
