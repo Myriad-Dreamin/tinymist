@@ -549,6 +549,11 @@ impl<F: FnMut(FilesystemEvent) + Send + Sync> NotifyActor<F> {
                 // or truncating the file. They are possibly flushing the file
                 // but not finished yet.
                 WatchState::Stable => {
+                    // Ignore the error if the previous snapshot already holds the same error
+                    // (e.g. an unsaved file or still-missing dependency across repeated syncs).
+                    if it.as_ref().is_err_and(|it| it == err) {
+                        return None;
+                    }
                     if matches!(err.as_ref(), FileError::NotFound(..) | FileError::Other(..)) {
                         entry.state = WatchState::EmptyOrRemoval {
                             recheck_at: self.logical_tick,
@@ -564,11 +569,6 @@ impl<F: FnMut(FilesystemEvent) + Send + Sync> NotifyActor<F> {
                         return None;
                     }
                     // Otherwise, we push the error to the consumer.
-
-                    // Ignores the error if the error is stable
-                    if it.as_ref().is_err_and(|it| it == err) {
-                        return None;
-                    }
                 }
 
                 // Very complicated case of check error sequence, so we simplify
@@ -1154,6 +1154,57 @@ mod tests {
             assert_eq!(harness.take_commands(), Vec::new());
             assert_eq!(harness.access.read_count(&dep), reads_before_event);
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn repeated_sync_of_missing_file_does_not_recheck_loop() {
+        let mut harness = NotifyActorHarness::new();
+        let dep = test_path("unsaved-main.typ");
+
+        harness.access.set_missing(&dep);
+        harness
+            .apply(MatrixInput::SyncDependency(vec![dep.clone()]))
+            .await;
+        let initial = harness.take_events();
+        assert_eq!(initial.len(), 1);
+        assert!(update_contains(
+            &initial[0],
+            &dep,
+            true,
+            ExpectedSnapshot::NotFound
+        ));
+
+        // Second sync while still missing must not enter EmptyOrRemoval / schedule
+        // a 50ms recheck that re-emits NotFound in a loop (#2780).
+        harness
+            .apply(MatrixInput::SyncDependency(vec![dep.clone()]))
+            .await;
+        harness.assert_no_events();
+        assert!(matches!(
+            harness
+                .actor
+                .watched_entries
+                .get(&dep)
+                .expect("watched entry must exist")
+                .state,
+            WatchState::Stable
+        ));
+        assert!(
+            harness.actor.undetermined_recv.try_recv().is_err(),
+            "stable NotFound must not enqueue a delayed recheck"
+        );
+
+        // Once the file appears on disk, polling still picks it up.
+        harness.access.set_content(&dep, "created");
+        harness.apply(MatrixInput::PollMissing).await;
+        let created = harness.take_events();
+        assert_eq!(created.len(), 1);
+        assert!(update_contains(
+            &created[0],
+            &dep,
+            false,
+            ExpectedSnapshot::Content("created")
+        ));
     }
 
     #[tokio::test(flavor = "current_thread")]
