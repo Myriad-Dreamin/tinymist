@@ -690,6 +690,9 @@ impl ExprWorker<'_> {
                 .into_iter()
                 .find_map(|(v, _)| match v {
                     Value::Str(s) => Some(Expr::Type(Ty::Value(InsTy::new(Value::Str(s))))),
+                    v if is_import && v.scope().is_some() => {
+                        Some(Expr::Type(Ty::Value(InsTy::new(v))))
+                    }
                     _ => None,
                 })
         })?;
@@ -1361,29 +1364,38 @@ impl ExprWorker<'_> {
     }
 
     fn fold_expr_and_val(&mut self, src: ConcolicExpr) -> Option<Expr> {
+        self.fold_expr_and_val_depth(src, 0)
+    }
+
+    fn fold_expr_and_val_depth(&mut self, src: ConcolicExpr, depth: usize) -> Option<Expr> {
         crate::log_debug_ct!("folding cc: {src:?}");
         match src {
             (None, Some(val)) => Some(Expr::Type(val)),
-            (expr, _) => self.fold_expr(expr),
+            (expr, _) => self.fold_expr_depth(expr, depth),
         }
     }
 
-    fn fold_expr(&mut self, expr: Option<Expr>) -> Option<Expr> {
+    fn fold_expr_depth(&mut self, expr: Option<Expr>, depth: usize) -> Option<Expr> {
+        const MAX_FOLD_DEPTH: usize = 16;
+        if depth >= MAX_FOLD_DEPTH {
+            return expr;
+        }
         crate::log_debug_ct!("folding cc: {expr:?}");
         match expr {
             Some(Expr::Decl(decl)) if !decl.is_def() => {
                 crate::log_debug_ct!("folding decl: {decl:?}");
                 let (x, y) = self.eval_ident(decl.name(), InterpretMode::Code);
-                self.fold_expr_and_val((x, y))
+                self.fold_expr_and_val_depth((x, y), depth + 1)
             }
             Some(Expr::Ref(r)) => {
                 crate::log_debug_ct!("folding ref: {r:?}");
-                self.fold_expr_and_val((r.root.clone(), r.term.clone()))
+                self.fold_expr_and_val_depth((r.root.clone(), r.term.clone()), depth + 1)
             }
             Some(Expr::Select(r)) => {
-                let lhs = self.fold_expr(Some(r.lhs.clone()));
+                let lhs = self.fold_expr_depth(Some(r.lhs.clone()), depth + 1);
                 crate::log_debug_ct!("folding select: {r:?} ([{lhs:?}].[{:?}])", r.key);
-                self.syntax_level_select(lhs?, &r.key, r.span)
+                let selected = self.syntax_level_select(lhs?, &r.key, r.span)?;
+                self.fold_expr_depth(Some(selected), depth + 1)
             }
             Some(expr) => {
                 crate::log_debug_ct!("folding expr: {expr:?}");
@@ -1412,6 +1424,19 @@ impl ExprWorker<'_> {
                 }
                 _ => None,
             },
+            Expr::Type(Ty::Value(v)) => {
+                let val = v.val.scope()?.get(key.name())?.read().clone();
+                let selected = Expr::Type(Ty::Value(InsTy::new(val)));
+                let select_ref = Interned::new(RefExpr {
+                    decl: key.clone(),
+                    root: Some(lhs.clone()),
+                    step: Some(selected.clone()),
+                    term: None,
+                });
+                self.resolve_as(select_ref.clone());
+                self.resolve_as_(span, select_ref);
+                Some(selected)
+            }
             _ => None,
         }
     }
@@ -1457,5 +1482,47 @@ mod tests {
     fn test_expr_size() {
         use super::*;
         assert!(size_of::<Expr>() <= size_of::<usize>() * 2);
+    }
+
+    #[test]
+    fn chained_field_import_resolves_items() {
+        let source = concat!(
+            "/// path: corners.typ\n",
+            "#let theorem() = [Theorem]\n",
+            "#let lemma() = [Lemma]\n",
+            "-----\n",
+            "/// path: presets.typ\n",
+            "#import \"corners.typ\"\n",
+            "-----\n",
+            "/// path: pkg.typ\n",
+            "#import \"presets.typ\"\n",
+            "-----\n",
+            "#import \"pkg.typ\"\n",
+            "#import pkg.presets.corners: theorem, lemma\n",
+            "#let x = theorem\n",
+        );
+
+        crate::tests::run_with_sources(source, |verse, path| {
+            crate::tests::run_with_ctx(verse, path, &|ctx, path| {
+                let src = ctx.source_by_path(&path).unwrap();
+                let ei = ctx.expr_stage(&src);
+                assert!(
+                    ei.exports.contains_key(&"theorem".into()),
+                    "expected `theorem` to be imported from chained field path"
+                );
+                let theorem_export = ei.exports.get(&"theorem".into()).unwrap();
+                assert!(
+                    matches!(
+                        theorem_export,
+                        super::Expr::Ref(r)
+                            if matches!(
+                                r.root.as_ref(),
+                                Some(super::Expr::Decl(d)) if matches!(d.as_ref(), super::Decl::Func(..))
+                            )
+                    ),
+                    "expected `theorem` import ref to resolve to target Func decl, got: {theorem_export:?}"
+                );
+            });
+        });
     }
 }
