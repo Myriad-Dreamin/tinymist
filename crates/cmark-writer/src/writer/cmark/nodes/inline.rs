@@ -18,12 +18,29 @@ impl CommonMarkWriter {
         Ok(())
     }
 
-    /// Write inline code surrounded by backticks.
+    /// Write inline code with a delimiter longer than any backtick run in the content.
     pub(crate) fn write_code_content(&mut self, content: &str) -> WriteResult<()> {
-        self.write_char('`')?;
+        let max_backticks = content.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+        if max_backticks == 0 {
+            self.write_char('`')?;
+            self.write_str(content)?;
+            return self.write_char('`');
+        }
+
+        let delimiter = "`".repeat(max_backticks + 1);
+        let pad = content.starts_with('`')
+            || content.ends_with('`')
+            || (content.starts_with([' ', '\r', '\n']) && content.ends_with([' ', '\r', '\n']));
+
+        self.write_str(&delimiter)?;
+        if pad {
+            self.write_char(' ')?;
+        }
         self.write_str(content)?;
-        self.write_char('`')?;
-        Ok(())
+        if pad {
+            self.write_char(' ')?;
+        }
+        self.write_str(&delimiter)
     }
 
     /// Write inline content surrounded by a delimiter.
