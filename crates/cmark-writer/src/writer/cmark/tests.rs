@@ -43,6 +43,18 @@ fn autolink_preserves_url() {
 }
 
 #[test]
+fn inline_code_preserves_backtick_runs() {
+    for (content, expected) in [
+        ("a ` b", "``a ` b``"),
+        ("``a``", "``` ``a`` ```"),
+        ("`", "`` ` ``"),
+        (" a`b ", "``  a`b  ``"),
+    ] {
+        assert_eq!(render(&Node::InlineCode(content.into())), expected);
+    }
+}
+
+#[test]
 fn thematic_break_ends_with_newline() {
     let document = Node::Document(vec![
         Node::ThematicBreak,
