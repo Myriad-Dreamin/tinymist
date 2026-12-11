@@ -25,6 +25,7 @@ import { setIsTinymist as previewSetIsTinymist } from "./features/preview-compat
 import { previewActivate, previewDeactivate } from "./features/preview";
 import { taskActivate } from "./features/tasks";
 import { devKitActivate } from "./features/dev-kit";
+import { zenEditingActivate } from "./features/zen-editing";
 import { labelActivate } from "./features/label";
 import { packageActivate } from "./features/package";
 import { toolActivate } from "./features/tool";
@@ -51,6 +52,7 @@ const systemActivateTable = (): FeatureEntry[] => [
   [extensionState.features.testing, testingActivate],
   [extensionState.features.testingDebug, testingDebugActivate],
   [extensionState.features.devKit, devKitActivate],
+  [true, zenEditingActivate],
   [extensionState.features.preview, previewActivateInTinymist, previewDeactivate],
   [extensionState.features.language, languageActivate],
 ];

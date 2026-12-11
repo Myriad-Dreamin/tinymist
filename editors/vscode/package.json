@@ -1499,6 +1499,11 @@
         "category": "Typst",
         "enablement": "!inDebugMode",
         "icon": "$(debug-alt)"
+      },
+      {
+        "command": "tinymist.toggleZenEditing",
+        "title": "Typst: Toggle Zen Editing",
+        "category": "Tinymist"
       }
     ],
     "keybindings": [
@@ -1539,6 +1544,10 @@
         {
           "command": "typst-preview.eject",
           "when": "activeWebviewPanelId == 'typst-preview'"
+        },
+        {
+          "command": "tinymist.toggleZenEditing",
+          "when": "resourceLangId == typst"
         }
       ],
       "editor/title": [
