@@ -247,6 +247,8 @@ pub enum Modifier {
     Static,
     /// Default library modifier.
     DefaultLibrary,
+    /// A documentation comment introduced by three slashes.
+    Documentation,
 }
 
 impl Modifier {
@@ -272,6 +274,7 @@ impl From<Modifier> for SemanticTokenModifier {
             ReadOnly => Self::READONLY,
             Static => Self::STATIC,
             DefaultLibrary => Self::DEFAULT_LIBRARY,
+            Documentation => Self::DOCUMENTATION,
         }
     }
 }
@@ -547,6 +550,9 @@ fn modifiers_from_node(node: &LinkedNode) -> ModifierSet {
         SyntaxKind::Emph => ModifierSet::new(&[Modifier::Emph]),
         SyntaxKind::Strong => ModifierSet::new(&[Modifier::Strong]),
         SyntaxKind::Math | SyntaxKind::Equation => ModifierSet::new(&[Modifier::Math]),
+        SyntaxKind::LineComment if node.leaf_text().starts_with("///") => {
+            ModifierSet::new(&[Modifier::Documentation])
+        }
         _ => ModifierSet::empty(),
     }
 }
@@ -728,6 +734,24 @@ mod tests {
         // Because modifiers are encoded in a 32 bit bitmask, we can't have more than 32
         // modifiers
         assert!(Modifier::iter().len() <= 32);
+    }
+
+    #[test]
+    fn semantic_tokens_doc_comments() {
+        let text = "// Ordinary\n/// Documentation\n///\n/* Block */";
+        crate::tests::run_with_sources(text, |verse, path| {
+            crate::tests::run_with_ctx(verse, path, &|ctx, path| {
+                let source = ctx.source_by_path(&path).unwrap();
+                let tokens = get_semantic_tokens(ctx.shared(), &source);
+                let modifiers: Vec<_> = tokens
+                    .iter()
+                    .filter(|t| t.token_type == TokenType::Comment as u32)
+                    .map(|t| t.token_modifiers_bitset)
+                    .collect();
+                let doc = Modifier::Documentation.bitmask();
+                assert_eq!(modifiers, [0, doc, doc, 0]);
+            });
+        });
     }
 
     #[test]
