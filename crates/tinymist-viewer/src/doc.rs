@@ -20,7 +20,7 @@ use xilem::{Pod, ViewCtx};
 
 use crate::{PageAccessibility, PageTextPosition, PageTextSelection};
 
-/// Accesses a raw vello [`Scene`] within a canvas that fills its parent
+/// Creates a view of a Typst page from a Vello [`Scene`].
 pub fn doc<State, Action, F, G>(
     scene: Arc<Scene>,
     scene_scale: f64,
@@ -56,7 +56,7 @@ pub enum ZoomAction {
     Reset,
 }
 
-/// The [`View`] created by [`canvas`].
+/// The page [`View`] created by [`doc()`].
 #[must_use = "View values do nothing unless provided to Xilem."]
 pub struct TypstDocPage<State, Action, F, G> {
     scene: Arc<Scene>,
@@ -177,11 +177,7 @@ where
 /// The preferred size of the square Canvas.
 const DEFAULT_LENGTH: Length = Length::const_px(100.);
 
-/// A widget used for drawing page.
-///
-/// A canvas takes a painter callback; every time the canvas is repainted, that
-/// callback in run with a [`Scene`].
-/// That Scene is then used as the canvas' contents.
+/// A widget that draws a page's stored Vello [`Scene`] at the current scale.
 #[derive(Default)]
 pub struct PageCanvas {
     alt_text: Option<ArcStr>,
@@ -285,7 +281,7 @@ impl PageCanvas {
 
     /// Sets the text that will describe the canvas to screen readers.
     ///
-    /// See [`Canvas::with_alt_text`] for details.
+    /// See [`Self::with_alt_text`] for details.
     pub fn set_alt_text(this: &mut WidgetMut<'_, Self>, alt_text: Option<impl Into<ArcStr>>) {
         this.widget.alt_text = alt_text.map(Into::into);
         this.ctx.request_accessibility_update();

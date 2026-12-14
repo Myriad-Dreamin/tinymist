@@ -1,9 +1,18 @@
+use std::sync::Arc;
+
 use futures::{SinkExt, StreamExt};
 use reflexo_typst::debug_loc::DocumentPosition;
 use tinymist_std::error::IgnoreLogging;
 use tokio::sync::{broadcast, mpsc};
 
-use super::{editor::EditorActorRequest, render::RenderActorRequest};
+use super::{
+    editor::EditorActorRequest,
+    render::{OutlineSources, RenderActorRequest, RenderedFrame},
+};
+use crate::{
+    DataPlane,
+    protocol::{OUTLINE_SOURCE, OutlineRow},
+};
 use crate::{ViewerWindowStateMessage, WsMessage, actor::editor::DocToSrcJumpResolveRequest};
 
 // pub type CursorPosition = DocumentPosition;
@@ -34,47 +43,78 @@ fn positions_req(event: &'static str, positions: Vec<DocumentPosition>) -> Strin
 
 pub struct WebviewActor<'a, C> {
     webview_websocket_conn: std::pin::Pin<&'a mut C>,
-    svg_receiver: mpsc::UnboundedReceiver<Vec<u8>>,
+    frames: mpsc::UnboundedReceiver<RenderedFrame>,
     mailbox: broadcast::Receiver<WebviewActorRequest>,
-
-    broadcast_sender: broadcast::Sender<WebviewActorRequest>,
-    editor_sender: mpsc::UnboundedSender<EditorActorRequest>,
-    render_sender: broadcast::Sender<RenderActorRequest>,
+    plane: DataPlane,
+    outline: Option<OutlineSources>,
 }
 
-pub struct Channels {
-    pub svg: (
-        mpsc::UnboundedSender<Vec<u8>>,
-        mpsc::UnboundedReceiver<Vec<u8>>,
-    ),
+impl<'a, C> WebviewActor<'a, C> {
+    pub fn new(
+        websocket_conn: std::pin::Pin<&'a mut C>,
+        frames: mpsc::UnboundedReceiver<RenderedFrame>,
+        plane: &DataPlane,
+    ) -> Self {
+        Self {
+            webview_websocket_conn: websocket_conn,
+            frames,
+            mailbox: plane.webview_tx.subscribe(),
+            plane: plane.clone(),
+            outline: None,
+        }
+    }
+
+    fn reveal_heading(&self, row: OutlineRow) -> Option<()> {
+        let sources = self.outline.as_ref()?;
+        if row.revision != sources.revision {
+            return None;
+        }
+        let target = sources.targets.get(row.index)?;
+        let view = sources.view.upgrade()?;
+        let current_document = || {
+            if self
+                .plane
+                .controller_attached
+                .as_ref()
+                .is_some_and(|connected| !*connected.borrow())
+            {
+                return None;
+            }
+            let doc = self.plane.doc_sender.read();
+            Arc::ptr_eq(doc.as_ref()?, &view).then_some(doc)
+        };
+        // Do the potentially long forward scan without blocking compilation.
+        drop(current_document()?);
+        let info = target.resolve(view.as_ref())?;
+        // Hold the read lock only through the final check and nonblocking send.
+        let _current = current_document()?;
+        self.plane
+            .editor_tx
+            .send(EditorActorRequest::DocToSrcJump(info))
+            .ok()
+    }
 }
 
-impl<'a, C> WebviewActor<'a, C>
+impl<C> WebviewActor<'_, C>
 where
     C: futures::Sink<WsMessage, Error = reflexo_typst::Error>
         + futures::Stream<Item = Result<WsMessage, reflexo_typst::Error>>,
 {
-    pub fn set_up_channels() -> Channels {
-        Channels {
-            svg: mpsc::unbounded_channel(),
+    async fn send_frame(&mut self, frame: RenderedFrame) -> Result<(), reflexo_typst::Error> {
+        if let Some(update) = frame.outline {
+            let bytes = update.snapshot.encode().unwrap_or_else(|err| {
+                // Signal unavailable metadata rather than leaving stale rows active.
+                log::warn!("Could not encode preview outline: {err}");
+                crate::protocol::OUTLINE_PREFIX.to_vec()
+            });
+            self.webview_websocket_conn
+                .send(WsMessage::Binary(bytes.into()))
+                .await?;
+            self.outline = Some(update.sources);
         }
-    }
-    pub fn new(
-        websocket_conn: std::pin::Pin<&'a mut C>,
-        svg_receiver: mpsc::UnboundedReceiver<Vec<u8>>,
-        broadcast_sender: broadcast::Sender<WebviewActorRequest>,
-        mailbox: broadcast::Receiver<WebviewActorRequest>,
-        editor_sender: mpsc::UnboundedSender<EditorActorRequest>,
-        render_sender: broadcast::Sender<RenderActorRequest>,
-    ) -> Self {
-        Self {
-            webview_websocket_conn: websocket_conn,
-            svg_receiver,
-            mailbox,
-            broadcast_sender,
-            editor_sender,
-            render_sender,
-        }
+        self.webview_websocket_conn
+            .send(WsMessage::Binary(frame.bytes.into()))
+            .await
     }
 
     pub async fn run(mut self) {
@@ -95,13 +135,15 @@ where
                         }
                     }
                 }
-                Some(svg) = self.svg_receiver.recv() => {
-                    log::trace!("WebviewActor: received svg from renderer");
+                Some(frame) = self.frames.recv() => {
                     let _scope = typst_timing::TimingScope::new("webview_actor_send_svg");
-                    self.webview_websocket_conn.send(WsMessage::Binary(svg.into()))
-                    .await.log_error("WebViewActor");
+                    if let Err(err) = self.send_frame(frame).await {
+                        log::info!("WebviewActor: cannot send preview frame: {err}");
+                        break;
+                    }
                 }
-                Some(msg) = self.webview_websocket_conn.next() => {
+                msg = self.webview_websocket_conn.next() => {
+                    let Some(msg) = msg else { break };
                     log::trace!("WebviewActor: received message from websocket: {msg:?}");
                     let Ok(msg) = msg else {
                         log::info!("WebviewActor: no more messages from websocket: {}", msg.unwrap_err());
@@ -124,10 +166,14 @@ where
                         }
                     };
                     if msg == "current" {
-                        self.render_sender.send(RenderActorRequest::RenderFullLatest).log_error("WebViewActor");
+                        self.plane.renderer_tx.send(RenderActorRequest::RenderFullLatest).log_error("WebViewActor");
+                    } else if msg.starts_with(OUTLINE_SOURCE) {
+                        if let Some(row) = OutlineRow::parse(&msg) {
+                            self.reveal_heading(row);
+                        }
                     } else if msg.starts_with("srclocation") {
                         let location = msg.split(' ').nth(1).unwrap();
-                        self.editor_sender.send(EditorActorRequest::DocToSrcJumpResolve(
+                        self.plane.editor_tx.send(EditorActorRequest::DocToSrcJumpResolve(
                             DocToSrcJumpResolveRequest {
                                 span: location.trim().to_owned(),
                             },
@@ -140,16 +186,16 @@ where
                         let y = location.get(2).map(|s| s.parse().unwrap()).unwrap_or(0.);
                         let pos = DocumentPosition { page_no, x, y };
 
-                        self.broadcast_sender.send(WebviewActorRequest::ViewportPosition(pos)).log_error("WebViewActor");
+                        self.plane.webview_tx.send(WebviewActorRequest::ViewportPosition(pos)).log_error("WebViewActor");
                     } else if msg.starts_with("src-point") {
                         let path = msg.split(' ').nth(1).unwrap();
                         let path = serde_json::from_str(path);
                         if let Ok(path) = path {
-                            self.render_sender.send(RenderActorRequest::WebviewResolveFrameLoc(path)).log_error("WebViewActor");
+                            self.plane.renderer_tx.send(RenderActorRequest::WebviewResolveFrameLoc(path)).log_error("WebViewActor");
                         };
                     } else if let Some(state) = msg.strip_prefix("viewer-window-state ") {
                         if let Ok(state) = serde_json::from_str::<ViewerWindowStateMessage>(state) {
-                            self.editor_sender.send(EditorActorRequest::ViewerWindowState(state)).log_error("WebViewActor");
+                            self.plane.editor_tx.send(EditorActorRequest::ViewerWindowState(state)).log_error("WebViewActor");
                         };
                     } else {
                         let err = self.webview_websocket_conn.send(WsMessage::Text(format!("error, received unknown message: {msg}"))).await;
@@ -164,4 +210,55 @@ where
         }
         log::info!("WebviewActor: exiting");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn only_current_rows_reach_an_attached_editor() {
+    use crate::outline::{snapshot, tests::compile_view};
+
+    let view = compile_view("= First");
+    let (_, targets) = snapshot(&view.doc().unwrap(), 7);
+    let (controller, attached) = tokio::sync::watch::channel(false);
+    let (editor_tx, mut editor) = mpsc::unbounded_channel();
+    let plane = DataPlane {
+        controller_attached: Some(attached),
+        format: tinymist_task::ExportTarget::Paged,
+        span_interner: Default::default(),
+        webview_tx: broadcast::channel(1).0,
+        editor_tx,
+        enable_partial_rendering: false,
+        invert_colors: String::new(),
+        renderer_tx: broadcast::channel(1).0,
+        doc_sender: Arc::new(parking_lot::RwLock::new(Some(view.clone()))),
+    };
+    let socket = std::pin::pin!(());
+    let mut actor = WebviewActor::new(socket, mpsc::unbounded_channel().1, &plane);
+    let row = OutlineRow {
+        revision: 7,
+        index: 0,
+    };
+    actor.outline = Some(OutlineSources {
+        revision: row.revision,
+        targets,
+        view: Arc::downgrade(&view),
+    });
+
+    actor.reveal_heading(row);
+    controller.send(true).unwrap();
+    actor.reveal_heading(OutlineRow { revision: 6, ..row });
+    actor.reveal_heading(OutlineRow { index: 1, ..row });
+    assert!(editor.is_empty());
+    for _ in 0..2 {
+        actor.reveal_heading(row);
+        assert!(matches!(
+            editor.try_recv(),
+            Ok(EditorActorRequest::DocToSrcJump(_))
+        ));
+        assert!(editor.is_empty());
+    }
+    // The old view can still be alive while the new pages are in flight.
+    *plane.doc_sender.write() = Some(compile_view("= Replacement"));
+    actor.reveal_heading(row);
+    assert!(editor.is_empty());
 }

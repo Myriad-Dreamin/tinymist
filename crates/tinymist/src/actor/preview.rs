@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
 use lsp_types::notification::Notification;
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,7 @@ pub struct PreviewTab {
 
 pub enum PreviewRequest {
     Started(PreviewTab),
+    BrowsingAddress(String, oneshot::Sender<Option<SocketAddr>>),
     Kill(String, oneshot::Sender<LspResult<JsonValue>>),
     KillAll(oneshot::Sender<LspResult<JsonValue>>),
     Scroll(String, ControlPlaneMessage),
@@ -50,6 +51,14 @@ impl PreviewActor {
             match req {
                 PreviewRequest::Started(tab) => {
                     self.tabs.insert(tab.task_id.clone(), tab);
+                }
+                PreviewRequest::BrowsingAddress(task_id, tx) => {
+                    let addr = self
+                        .tabs
+                        .get(&task_id)
+                        .filter(|tab| tab.is_primary && !tab.is_background)
+                        .map(|tab| tab.srv.addr);
+                    let _ = tx.send(addr);
                 }
                 PreviewRequest::Kill(task_id, tx) => {
                     self.kill(task_id, tx).await;

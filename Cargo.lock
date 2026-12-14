@@ -3750,6 +3750,7 @@ dependencies = [
  "dpi",
  "linebender_include_doc_path",
  "masonry_core",
+ "parley",
  "smallvec",
  "tracing",
  "vello",

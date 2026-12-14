@@ -43,15 +43,18 @@ use xilem::view::{
 use xilem::{AppState, EventLoop, WidgetView, WindowId, Xilem, window};
 
 mod native_title_bar;
+mod outline;
 mod title_bar;
 
+use outline::Outline;
+use tinymist_preview::protocol::{OUTLINE_HEADER, OUTLINE_VERSION, OutlineSnapshot};
 use tinymist_preview::{
     ViewerWindowState as ControlPlaneViewerWindowState, ViewerWindowStateMessage,
 };
 use tinymist_viewer::doc::{ZoomAction, doc};
 use tinymist_viewer::incr::{IncrVelloDocClient, RenderedPage};
-use tinymist_viewer::protocol::preview_update_from_bytes;
-use tinymist_viewer::zoom_portal::zoom_portal;
+use tinymist_viewer::protocol::{OutlineStream, editor_jump_from_bytes, preview_update_from_bytes};
+use tinymist_viewer::zoom_portal::{PageLayout, zoom_portal};
 use title_bar::{TITLE_BAR_HEIGHT, TitleBarAction, title_bar};
 
 const DEFAULT_ZOOM_SCALE: f64 = 1.0;
@@ -133,6 +136,8 @@ fn main() -> Result<()> {
             initial_window_state,
             running: true,
             pages: vec![],
+            outline: Outline::default(),
+            editor_jump: vec![],
             background_color: None,
             window_size: default_size,
             connection: ConnectionStatus::Connecting,
@@ -398,6 +403,8 @@ struct PreviewState {
     initial_window_state: ViewerWindowState,
     running: bool,
     pages: Vec<RenderedPage>,
+    outline: Outline,
+    editor_jump: Vec<DocumentPosition>,
     background_color: Option<Color>,
     window_size: Size,
     connection: ConnectionStatus,
@@ -532,6 +539,7 @@ impl PreviewState {
 
                     let config = ClientConfig::new(address.as_str())
                         .header("Origin", "http://localhost:23625")
+                        .header(OUTLINE_HEADER, OUTLINE_VERSION)
                         .reconnect_interval(RECONNECT_INTERVAL);
                     let client_proxy = proxy.clone();
                     let (handle, future) = ezsockets::connect(
@@ -540,6 +548,7 @@ impl PreviewState {
                             client,
                             doc: IncrDocClient::default(),
                             vello: IncrVelloDocClient::default(),
+                            outline: OutlineStream::default(),
                             connect_attempts: 0,
                         },
                         config,
@@ -554,6 +563,11 @@ impl PreviewState {
                                     break;
                                 };
                                 match event {
+                                    PreviewEvent::OutlineSource(snapshot, index) => {
+                                        if handle.call((snapshot, index)).is_err() {
+                                            log::warn!("Preview closed before source navigation");
+                                        }
+                                    }
                                     PreviewEvent::Click { page_idx, x, y } => {
                                         log::debug!("client click: [{page_idx}] {x}, {y}");
                                         let frame_loc = DocumentPosition {
@@ -630,23 +644,29 @@ impl PreviewState {
                     RenderRequest::New {
                         pages,
                         background_color,
+                        outline,
                     } => {
+                        arg.outline.replace(outline, &pages);
                         arg.pages = pages;
                         arg.background_color = background_color;
                     }
+                    RenderRequest::EditorJump(targets) => arg.editor_jump = targets,
+                    RenderRequest::RenderFailed => {
+                        arg.editor_jump.clear();
+                        arg.outline.clear(false);
+                    }
                     RenderRequest::Connection(connection) => {
+                        arg.editor_jump.clear();
+                        arg.outline
+                            .clear(!matches!(connection, ConnectionStatus::Stopped { .. }));
                         arg.connection = connection;
                     }
                 }
             },
         );
 
-        // todo: fill background size
-        // , canvas: &dyn CanvasDevice, ts: sk::Transform
-        // let pg = &self.pages[idx];
-        // canvas.set_fill_style_str(self.fill.as_ref());
-        // canvas.fill_rect(0., 0., pg.size.x.0 as f64, pg.size.y.0 as f64);
-
+        let mut layout = PageLayout::default();
+        let fitted_width = fitted_page_width(self.window_size.width);
         let page_list = self
             .pages
             .iter()
@@ -659,17 +679,13 @@ impl PreviewState {
                 let width = page.size.width;
                 let height = page.size.height;
 
-                // Adjusts size
-                // This is a hack to hide the vertical scrollbar.
-                // todo: hide vertical scrollbar
-                let fitted_width = fitted_page_width(self.window_size.width);
                 let elem_scale = page_scale(fitted_width, width, self.zoom_scale);
+                let size = layout.push(page.size, elem_scale);
                 let elem_width = if width > 0.0 {
-                    width * elem_scale
+                    size.width
                 } else {
                     fitted_width
                 };
-                let elem_height = elem_scale * height;
                 // The sized box is necessary to avoid collapsing the canvas.
                 sized_box(
                     doc(
@@ -705,7 +721,7 @@ impl PreviewState {
                     .accessibility(page_accessibility),
                 )
                 .fixed_width(Length::const_px(elem_width))
-                .fixed_height(Length::const_px(elem_height))
+                .fixed_height(Length::const_px(size.height))
             })
             .collect::<Vec<_>>();
         let status_overlay = if let Some(message) =
@@ -776,6 +792,10 @@ impl PreviewState {
             None
         };
 
+        let mut jump = std::mem::take(&mut self.editor_jump);
+        if let Some(target) = self.outline.take_jump() {
+            jump = vec![target];
+        }
         let preview_content = resize_observer(
             |state: &mut PreviewState, size: Size| {
                 state.window_size = size;
@@ -784,10 +804,11 @@ impl PreviewState {
             fork(
                 zstack((
                     zoom_portal(
-                        flex_col(page_list),
+                        flex_col(page_list).gap(Gap::new(masonry::theme::DEFAULT_GAP)),
                         self.zoom_scale,
                         |state: &mut PreviewState, action| state.apply_zoom(action),
-                    ),
+                    )
+                    .pages(layout, jump),
                     status_overlay,
                     help_overlay,
                 )),
@@ -795,11 +816,12 @@ impl PreviewState {
             ),
         );
 
+        let body = self.outline.split(preview_content.boxed());
         flex_col((
             title_bar(self.window_title(), |state: &mut PreviewState, action| {
                 state.handle_title_bar_action(action)
             }),
-            preview_content.flex(1.0),
+            body.flex(1.0),
         ))
         .gap(Gap::ZERO)
     }
@@ -955,22 +977,33 @@ fn status_typst_source(message: &str, width: f64, height: f64) -> String {
 
 fn help_overlay_typst_source(width: f64, height: f64) -> String {
     let panel_width = help_overlay_panel_width(width);
+    let source_key = if cfg!(target_os = "macos") {
+        "Cmd"
+    } else {
+        "Ctrl"
+    };
     let key_column_width = (panel_width * 0.4)
         .clamp(190.0, 270.0)
         .min(panel_width * 0.48);
 
     format!(
         r##"#set page(width: {width}pt, height: {height}pt, margin: 0pt)
-#set text(font: "New Computer Modern", size: 21pt, fill: rgb("#d9d9d9"))
+#set text(font: "New Computer Modern", size: 18pt, fill: rgb("#d9d9d9"))
 #let key(body) = box(
   fill: rgb("#3a3a3a"),
   stroke: 0.65pt + rgb("#626262"),
   radius: 4pt,
-  inset: (x: 11pt, y: 5pt),
-  text(size: 18pt, fill: rgb("#f7f7f7"), body),
+  inset: (x: 8pt, y: 5pt),
+  text(size: 16pt, fill: rgb("#f7f7f7"), body),
 )
 #let sep = text(fill: rgb("#858585"))[/]
-#let desc(body) = text(size: 21pt, fill: rgb("#d9d9d9"), body)
+#let desc(body) = text(size: 18pt, fill: rgb("#d9d9d9"), body)
+#let bindings = grid.with(
+  columns: ({key_column_width}pt, 1fr),
+  column-gutter: 18pt,
+  row-gutter: 10pt,
+  align: (right + horizon, left + horizon),
+)
 
 #place(center + horizon)[
   #block(
@@ -978,15 +1011,11 @@ fn help_overlay_typst_source(width: f64, height: f64) -> String {
     fill: rgb("#252525"),
     stroke: 0.8pt + rgb("#505050"),
     radius: 8pt,
-    inset: (x: 32pt, y: 30pt),
+    inset: (x: 20pt, y: 22pt),
   )[
-    #text(size: 27pt, weight: "semibold", fill: rgb("#ffffff"))[Key Bindings]
-    #v(20pt)
-    #grid(
-      columns: ({key_column_width}pt, 1fr),
-      column-gutter: 28pt,
-      row-gutter: 13pt,
-      align: (right + horizon, left + horizon),
+    #text(size: 22pt, weight: "semibold", fill: rgb("#ffffff"))[Document]
+    #v(10pt)
+    #bindings(
       [#key[Ctrl/Cmd] #key[Wheel]],
       desc[Zoom around cursor],
       [#key[Ctrl/Cmd] #key[+] #sep #key[-]],
@@ -995,12 +1024,27 @@ fn help_overlay_typst_source(width: f64, height: f64) -> String {
       desc[Reset zoom],
       [#key[Arrow keys]],
       desc[Scroll by line],
-      [#key[Page Up] #sep #key[Page Down]],
+      [#key[Page Up / Down]],
       desc[Scroll by page],
       [#key[Home] #sep #key[End]],
-      desc[Jump to document edges],
+      desc[Go to start or end],
       [#key[Click page]],
       desc[Sync source position],
+    )
+    #v(14pt)
+    #text(size: 22pt, weight: "semibold", fill: rgb("#ffffff"))[Outline]
+    #v(10pt)
+    #bindings(
+      [#key[Up] #sep #key[Down]],
+      desc[Move between headings],
+      [#key[Click] #sep #key[Enter]],
+      desc[Go to heading],
+      [#key[{source_key} + click / Enter]],
+      desc[Also reveal source],
+      [#key[Divider: Left / Right]],
+      desc[Resize outline],
+      [#key[Divider: Enter]],
+      desc[Hide or show outline],
     )
   ]
 ]
@@ -1185,6 +1229,7 @@ fn previous_zoom_factor(current: f64) -> f64 {
 
 enum PreviewEvent {
     Click { page_idx: usize, x: f32, y: f32 },
+    OutlineSource(Arc<OutlineSnapshot>, usize),
 }
 
 struct Client {
@@ -1192,12 +1237,13 @@ struct Client {
     client: ezsockets::Client<Self>,
     doc: IncrDocClient,
     vello: IncrVelloDocClient,
+    outline: OutlineStream,
     connect_attempts: usize,
 }
 
 #[async_trait::async_trait]
 impl ezsockets::ClientExt for Client {
-    type Call = ();
+    type Call = (Arc<OutlineSnapshot>, usize);
 
     async fn on_text(&mut self, text: ezsockets::Utf8Bytes) -> Result<(), ezsockets::Error> {
         log::info!("received message: {text}");
@@ -1205,6 +1251,9 @@ impl ezsockets::ClientExt for Client {
     }
 
     async fn on_binary(&mut self, bytes: ezsockets::Bytes) -> Result<(), ezsockets::Error> {
+        if self.outline.stage(&bytes) {
+            return Ok(());
+        }
         if let Some(update) = preview_update_from_bytes(bytes.as_ref()) {
             if update.reset_before_merge {
                 self.doc = IncrDocClient::default();
@@ -1219,6 +1268,12 @@ impl ezsockets::ClientExt for Client {
                 Ok(scene) => scene,
                 Err(err) => {
                     log::error!("Error rendering pages: {err}");
+                    let _ = self.proxy.message(RenderRequest::RenderFailed);
+                    if self.outline.render_failed()
+                        && let Err(err) = self.client.text("current")
+                    {
+                        log::warn!("Error requesting preview refresh: {err}");
+                    }
                     return Ok(());
                 }
             };
@@ -1227,7 +1282,10 @@ impl ezsockets::ClientExt for Client {
             let _ = self.proxy.message(RenderRequest::New {
                 pages,
                 background_color,
+                outline: self.outline.rendered(update.reset_before_merge),
             });
+        } else if let Some(targets) = editor_jump_from_bytes(&bytes) {
+            let _ = self.proxy.message(RenderRequest::EditorJump(targets));
         } else {
             log::info!("received bytes: {bytes:?}");
         }
@@ -1238,6 +1296,7 @@ impl ezsockets::ClientExt for Client {
     async fn on_connect(&mut self) -> Result<(), ezsockets::Error> {
         log::info!("connected to websocket");
         self.connect_attempts = 0;
+        self.outline = OutlineStream::default();
         self.doc = IncrDocClient::default();
         self.vello.reset();
         send_connection_status(&self.proxy, ConnectionStatus::Connected);
@@ -1295,8 +1354,12 @@ impl ezsockets::ClientExt for Client {
         Ok(ClientCloseMode::Reconnect)
     }
 
-    async fn on_call(&mut self, call: Self::Call) -> Result<(), ezsockets::Error> {
-        let () = call;
+    async fn on_call(&mut self, (snapshot, index): Self::Call) -> Result<(), ezsockets::Error> {
+        if let Some(request) = self.outline.source_request(&snapshot, index)
+            && let Err(err) = self.client.text(request)
+        {
+            log::warn!("Error sending outline source request: {err}");
+        }
         Ok(())
     }
 }
@@ -1305,7 +1368,10 @@ enum RenderRequest {
     New {
         pages: Vec<RenderedPage>,
         background_color: Option<Color>,
+        outline: Option<Arc<OutlineSnapshot>>,
     },
+    EditorJump(Vec<DocumentPosition>),
+    RenderFailed,
     Connection(ConnectionStatus),
 }
 
@@ -1313,6 +1379,8 @@ impl fmt::Debug for RenderRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::New { pages, .. } => write!(f, "New(pages = {:?})", pages.len()),
+            Self::EditorJump(targets) => write!(f, "EditorJump({} targets)", targets.len()),
+            Self::RenderFailed => f.write_str("RenderFailed"),
             Self::Connection(connection) => write!(f, "Connection({connection:?})"),
         }
     }
