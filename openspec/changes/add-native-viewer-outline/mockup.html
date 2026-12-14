@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Geometry.typ — Outline layout study</title>
+<style>
+  * { box-sizing: border-box; }
+  :root { font: 14px/1.5 system-ui, sans-serif; color: #ededed; background: #292929; }
+  body { margin: 0; height: 100dvh; display: grid; grid-template-rows: 44px 1fr; overflow: hidden; }
+  button { font: inherit; color: inherit; border: 0; background: none; cursor: pointer; }
+  :focus-visible { outline: 2px solid #85c5ff; outline-offset: -2px; }
+  header { display: flex; align-items: center; padding: 0 15px; gap: 10px; user-select: none; }
+  header small { margin-left: auto; color: #bababa; }
+  #help { width: 26px; height: 26px; border-radius: 50%; border: 1px solid #737373; line-height: 1; }
+  #help:hover, nav button:hover { background: #ffffff13; }
+  #workspace { position: relative; min-height: 0; display: grid; grid-template-columns: var(--left, 240px) 1fr; }
+  aside { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: #222325; container: tree / inline-size; }
+  aside[inert] { visibility: hidden; }
+  #label { margin: 0; padding: 15px 18px 10px; font-size: 13px; font-weight: 600; }
+  nav { overflow: auto; overscroll-behavior: contain; padding: 0 12px 20px 8px; scrollbar-width: thin; scrollbar-color: #64666a transparent; }
+  nav button { display: block; width: 100%; border-radius: 5px; padding: 7px 10px; text-align: left; overflow-wrap: anywhere; }
+  nav .sub { padding: 5px 8px 5px 26px; color: #c9cbcf; font-size: 13px; }
+  nav .sub + :not(.sub) { margin-top: 7px; }
+  @container tree (max-width: 190px) {
+    nav { padding-inline: 6px 5px; }
+    nav button { padding-inline: 6px; font-size: 13px; }
+    nav .sub { padding-inline: 18px 4px; font-size: 12.5px; }
+  }
+  #divider { position: absolute; inset: 0 auto 0 var(--left, 240px); z-index: 1; width: 12px;
+    transform: translateX(-50%); cursor: col-resize; touch-action: none; user-select: none; outline: 0; }
+  #divider::before { content: ""; position: absolute; inset: 0 5px 0 6px; background: #4a4c50; }
+  #divider:hover::before, #divider:focus-visible::before, .dragging #divider::before { background: #81b4e6; inset-inline: 5px; }
+  #divider::after { content: ""; position: absolute; top: calc(50% - 19px); left: 4px; width: 4px; height: 38px; background: #83878d; border-radius: 5px; }
+  #handle { display: grid; place-items: center; position: absolute; top: 10px; left: -6px;
+    width: 24px; height: 30px; border: 1px solid #53555a; border-radius: 7px; color: #efefef; background: #303236; cursor: pointer; }
+  #handle:hover, #divider:focus-visible #handle { background: #3c4c61; border-color: #85c5ff; }
+  #divider[data-hidden]::after, #divider[data-hidden]::before { display: none; }
+  #divider[data-hidden] #handle { left: 6px; border-radius: 0 7px 7px 0; border-left: 0; }
+  #divider[data-hidden] svg { transform: rotate(180deg); }
+  .dragging, .dragging * { cursor: col-resize !important; user-select: none; }
+  main { min-width: 0; min-height: 0; overflow: auto; overflow-anchor: none; scrollbar-width: thin;
+    background: #424448; color: #212121; scroll-padding-top: 18px; }
+  #pages { container-type: inline-size; }
+  article { background: #fffefa; width: 100%; min-height: 141.42cqw; margin-bottom: 12px; padding: 7cqw 11cqw;
+    font: 2.36cqw/1.48 "Libertinus Serif", "Liberation Serif", Georgia, serif; }
+  article:last-child { margin-bottom: 0; }
+  .running { display: flex; justify-content: space-between; color: #626260; padding-bottom: 1.2cqw;
+    border-bottom: .13cqw solid #bbb9b4; margin-bottom: 6cqw; font-size: 1.85cqw; font-variant: small-caps; letter-spacing: .08em; }
+  h1 { font-size: 3.8cqw; font-weight: 600; line-height: 1.13; margin: 0 0 3cqw; }
+  h2 { font-size: 2.85cqw; line-height: 1.2; margin: 4cqw 0 1cqw; }
+  article p { margin: 1.5cqw 0; }
+  .equation { text-align: center; font-size: 2.7cqw; font-style: italic; margin: 3cqw 0; }
+  dialog { background: #282a2d; color: white; padding: 18px 24px; width: min(390px, 88vw); border: 1px solid #595b5f; border-radius: 10px; }
+  dialog::backdrop { background: #0005; }
+  dialog button { float: right; background: #41454a; border-radius: 5px; padding: 6px 14px; }
+  output { position: absolute; bottom: 16px; right: 18px; background: #292a2d; color: white; padding: 8px 14px; border-radius: 6px; pointer-events: none; }
+</style>
+</head>
+<body>
+<header>
+  <svg width="16" height="18" viewBox="0 0 16 18" fill="none" stroke="currentColor" aria-hidden="true">
+    <path d="M2 1h7l5 5v11H2zM9 1v5h5M5 10h6M5 13h4"/>
+  </svg>
+  Geometry.typ <small>Layout study</small>
+  <button id="help" aria-label="How to use this mockup">?</button>
+</header>
+<div id="workspace">
+  <div id="divider" role="separator" aria-label="Outline width" aria-controls="outline"
+       aria-orientation="vertical" aria-valuemin="0" tabindex="0">
+    <span id="handle">
+      <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+        <path d="M8 2 4 6l4 4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    </span>
+  </div>
+  <aside id="outline">
+    <div id="label">Outline</div>
+    <nav aria-labelledby="label"></nav>
+  </aside>
+  <main tabindex="0" aria-label="Sample document">
+    <div id="pages">
+      <article>
+        <div class="running">Geometry of surfaces <span>1</span></div>
+        <h1>Curves in the plane</h1>
+        <p>Imagine walking along a path with a compass in hand. Two measurements describe the walk locally. How far have you traveled, and in which direction are you moving?</p>
+        <h2>Parametrization</h2>
+        <p>A smooth curve assigns a point in the plane to each value of a parameter. The same trace admits many parametrizations. For example, a unit circle can be traversed at any constant speed.</p>
+        <p class="equation">γ(t) = (cos t, sin t)</p>
+        <h2>Arc length</h2>
+        <p>The length of a small segment is approximately the speed times the elapsed time. Integrating the speed gives the distance along the curve.</p>
+        <p class="equation">s(t) = ∫₀ᵗ ‖γ′(u)‖ du</p>
+        <h2>Unit tangents</h2>
+        <p>For a regular curve, divide the velocity by its length to obtain the unit tangent. In arc length coordinates the tangent already has unit length.</p>
+        <h2>Example</h2>
+        <p>On the circle above, the tangent at the point (1, 0) points straight up. After a quarter turn it points to the left.</p>
+      </article>
+      <article>
+        <div class="running">Geometry of surfaces <span>2</span></div>
+        <h1>Local geometry</h1>
+        <p>A surface patch describes a small piece of a surface by two coordinates. Holding one coordinate fixed gives a curve in the surface.</p>
+        <h2>Tangent planes</h2>
+        <p>The velocities of the two coordinate curves span the tangent plane at a regular point of the patch.</p>
+        <h2>The unit normal</h2>
+        <p>Taking a cross product of the two tangent vectors gives a direction perpendicular to the surface. Its sign depends on their order.</p>
+        <p class="equation">N = (Xᵤ × Xᵥ) / ‖Xᵤ × Xᵥ‖</p>
+        <h2>The first fundamental form</h2>
+        <p>Taking inner products of tangent vectors equips the tangent plane with a metric. This tells us how to measure lengths on the surface.</p>
+        <h2>Example</h2>
+        <p>Unrolling a piece of a cylinder preserves the lengths of curves drawn on it. Its metric agrees locally with the Euclidean metric in the plane.</p>
+      </article>
+      <article>
+        <div class="running">Geometry of surfaces <span>3</span></div>
+        <h1>Curvature</h1>
+        <p>Two surfaces may share a tangent plane at a point and bend away from it in quite different ways.</p>
+        <h2>The shape operator</h2>
+        <p>The derivative of the unit normal, with a change of sign, defines a linear map of the tangent plane to itself.</p>
+        <h2>Principal directions</h2>
+        <p>The shape operator is self-adjoint. At each point we can choose an orthonormal basis of eigenvectors. The corresponding eigenvalues are the principal curvatures.</p>
+        <h2>Gaussian curvature</h2>
+        <p>Multiplying the principal curvatures gives a quantity independent of the choice of normal.</p>
+        <p class="equation">K = κ₁ κ₂</p>
+        <h2>Mean curvature</h2>
+        <p>The average of the principal curvatures changes sign if we reverse the chosen normal.</p>
+      </article>
+      <article>
+        <div class="running">Geometry of surfaces <span>4</span></div>
+        <h1>Paths on a surface</h1>
+        <p>The metric gives us a way to compare the lengths of neighboring paths with fixed endpoints.</p>
+        <h2>Geodesics</h2>
+        <p>A geodesic traversed at constant speed has no tangential acceleration. On a sphere these paths follow great circles.</p>
+        <h2>Parallel transport</h2>
+        <p>A tangent vector can move along a curve while its derivative remains normal to the surface. This rule preserves its length.</p>
+        <h2>Closed curves</h2>
+        <p>After a trip around a closed path, a parallel vector may return pointing in a different direction. The rotation records information about the surface inside the loop.</p>
+        <h2>Further reading</h2>
+        <p>The relation between total curvature and topology is expressed by the Gauss–Bonnet theorem.</p>
+      </article>
+    </div>
+  </main>
+</div>
+<dialog>
+  <strong>Outline layout study</strong>
+  <p>Drag the divider to resize. Drag it to the left edge to hide the outline. Click the chevron to hide or restore it.</p>
+  <p>With the divider focused, use Left and Right to resize or Enter to hide and restore. Move through headings with Up and Down. Enter jumps to the heading.</p>
+  <p>These are sample pages. Ctrl-click, or Command-click on macOS, illustrates a source request without opening an editor.</p>
+  <form method="dialog"><button>Close</button></form>
+</dialog>
+<output hidden></output>
+<script>
+  const workspace = document.querySelector('#workspace')
+  const divider = document.querySelector('#divider')
+  const outline = document.querySelector('#outline')
+  const nav = document.querySelector('nav')
+  const viewer = document.querySelector('main')
+  const pages = Array.from(document.querySelectorAll('article'))
+  const status = document.querySelector('output')
+  let width = 240, preferred = 240, drag, timer
+
+  function bounds() {
+    const max = Math.floor(workspace.clientWidth * 0.4)
+    return { min: Math.min(160, max), max }
+  }
+
+  // Keep the same point of the current page at the top of the viewport.
+  function capture() {
+    const top = viewer.getBoundingClientRect().top
+    const page = pages.find(p => p.getBoundingClientRect().bottom > top) || pages.at(-1)
+    const rect = page.getBoundingClientRect()
+    return { page, fraction: (top - rect.top) / rect.height }
+  }
+
+  function place(value, anchor = capture()) {
+    const { min, max } = bounds()
+    width = value <= 0 ? 0 : Math.min(max, Math.max(min, Math.round(value)))
+    if (!width && outline.contains(document.activeElement)) divider.focus({preventScroll: true})
+    outline.inert = !width
+    workspace.style.setProperty('--left', width + 'px')
+    divider.toggleAttribute('data-hidden', !width)
+    divider.setAttribute('aria-valuemax', max)
+    divider.setAttribute('aria-valuenow', width)
+    divider.setAttribute('aria-valuetext', width ? width + ' pixels' : 'Outline hidden')
+    divider.title = width ? 'Drag to resize the outline' : 'Drag to restore the outline'
+    document.querySelector('#handle').title = width ? 'Hide outline' : 'Show outline'
+    const rect = anchor.page.getBoundingClientRect()
+    viewer.scrollTop += rect.top - viewer.getBoundingClientRect().top + rect.height * anchor.fraction
+  }
+
+  divider.addEventListener('pointerdown', e => {
+    if (drag || e.button !== 0 || !e.isPrimary) return
+    divider.focus({preventScroll: true})
+    drag = { id: e.pointerId, x: e.clientX, start: width, anchor: capture(),
+      onHandle: !!e.target.closest('#handle'), moved: false }
+    divider.setPointerCapture(e.pointerId)
+  })
+  divider.addEventListener('pointermove', e => {
+    if (!drag || drag.id !== e.pointerId) return
+    const dx = e.clientX - drag.x
+    if (!drag.moved && Math.abs(dx) < 4) return
+    drag.moved = true
+    workspace.classList.add('dragging')
+    const target = drag.start + dx
+    place(target < bounds().min / 2 ? 0 : target, drag.anchor)
+  })
+  function endDrag(cancel) {
+    if (!drag) return
+    const old = drag
+    drag = null
+    workspace.classList.remove('dragging')
+    if (divider.hasPointerCapture(old.id)) divider.releasePointerCapture(old.id)
+    if (cancel) place(old.start, old.anchor)
+    else if (!old.moved && old.onHandle) place(width ? 0 : preferred, old.anchor)
+    else if (old.moved && width) preferred = width
+  }
+  divider.addEventListener('pointerup', e => { if (drag?.id === e.pointerId) endDrag(false) })
+  divider.addEventListener('lostpointercapture', () => endDrag(true))
+  divider.addEventListener('pointercancel', () => endDrag(true))
+  divider.addEventListener('keydown', e => {
+    if (e.key === 'Escape') return endDrag(true)
+    if (drag || !['Enter', 'ArrowLeft', 'ArrowRight'].includes(e.key)) return
+    e.preventDefault()
+    if (e.key === 'Enter') {
+      if (!e.repeat) place(width ? 0 : preferred)
+    } else {
+      const { min } = bounds()
+      if (e.key === 'ArrowRight') place(width ? width + 16 : min)
+      else if (width) place(width <= min ? 0 : width - 16)
+      if (width) preferred = width
+    }
+  })
+  window.addEventListener('resize', () => {
+    endDrag(true)
+    place(width ? preferred : 0)
+  })
+
+  function activate(heading, modified) {
+    const offset = heading.getBoundingClientRect().top - viewer.getBoundingClientRect().top
+    viewer.scrollTop += offset - 18
+    clearTimeout(timer)
+    status.hidden = !modified
+    if (modified) {
+      status.textContent = 'Simulated source request for “' + heading.textContent + '”'
+      timer = setTimeout(() => { status.hidden = true }, 2200)
+    }
+  }
+
+  const rows = Array.from(viewer.querySelectorAll('h1, h2'), (heading, index) => {
+    const row = document.createElement('button')
+    row.textContent = heading.textContent
+    row.tabIndex = index ? -1 : 0
+    if (heading.tagName === 'H2') row.className = 'sub'
+    row.addEventListener('click', e => activate(heading, e.ctrlKey || e.metaKey))
+    row.addEventListener('focus', () => {
+      for (const item of rows) item.tabIndex = item === row ? 0 : -1
+    })
+    row.addEventListener('keydown', e => {
+      if (e.key === 'Enter') {
+        e.preventDefault()
+        activate(heading, e.ctrlKey || e.metaKey)
+      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault()
+        rows[index + (e.key === 'ArrowDown' ? 1 : -1)]?.focus()
+      }
+    })
+    nav.append(row)
+    return row
+  })
+  document.querySelector('#help').onclick = () => document.querySelector('dialog').showModal()
+  place(preferred)
+</script>
+</body>
+</html>

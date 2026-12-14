@@ -126,6 +126,13 @@ pub struct Previewer {
     control_plane_handle: tokio::task::JoinHandle<()>,
 }
 
+/// Options negotiated separately for each data WebSocket.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DataPlaneOptions {
+    /// Deliver bookmarks before the corresponding paged document.
+    pub outline: bool,
+}
+
 impl Previewer {
     /// Sends stop requests to preview actors.
     pub async fn stop(&mut self) {
@@ -152,19 +159,50 @@ impl Previewer {
         SFut: Future<Output = S> + Send + 'static,
     >(
         &mut self,
-        mut streams: mpsc::UnboundedReceiver<SFut>,
+        streams: mpsc::UnboundedReceiver<SFut>,
         caster: impl Fn(S) -> Result<C, Error> + Send + Sync + Copy + 'static,
     ) {
+        self.start_data_plane_with_options(streams, move |stream| async move {
+            caster(stream.await).map(|socket| (socket, DataPlaneOptions::default()))
+        });
+    }
+
+    /// Accept upgraded streams and their per-connection capabilities.
+    pub fn start_data_plane_with_options<C, T, F>(
+        &mut self,
+        mut streams: mpsc::UnboundedReceiver<T>,
+        open: impl Fn(T) -> F + Send + Sync + Copy + 'static,
+    ) where
+        C: futures::Sink<WsMessage, Error = Error>
+            + futures::Stream<Item = Result<WsMessage, Error>>
+            + Send
+            + 'static,
+        T: Send + 'static,
+        F: Future<Output = Result<(C, DataPlaneOptions), Error>> + Send + 'static,
+    {
         let idle_timeout = reflexo_typst::time::Duration::from_secs(5);
         let (conn_handler, shutdown_tx, mut shutdown_data_plane_rx) =
             self.data_plane_resources.take().unwrap();
         let (alive_tx, mut alive_rx) = mpsc::unbounded_channel::<()>();
+        // The editor and its span interner belong to the preview task. Only
+        // the vector renderer and native source table are per connection.
+        let editor_outline = Arc::new(std::sync::Once::new());
 
         let recv = move |conn| {
             let h = conn_handler.clone();
             let alive_tx = alive_tx.clone();
-            tokio::spawn(async move {
-                let conn: C = caster(conn.await).unwrap();
+            let editor_outline = editor_outline.clone();
+            async move {
+                struct FinallySend(mpsc::UnboundedSender<()>);
+                impl Drop for FinallySend {
+                    fn drop(&mut self) {
+                        let _ = self.0.send(());
+                    }
+                }
+                let _send = FinallySend(alive_tx);
+                let Some((conn, options)) = open(conn).await.log_error("OpenPreviewSocket") else {
+                    return;
+                };
                 tokio::pin!(conn);
 
                 if h.enable_partial_rendering {
@@ -179,39 +217,34 @@ impl Previewer {
                     .await
                     .log_error("SendInvertColor");
                 }
-                let actor::webview::Channels { svg } =
-                    actor::webview::WebviewActor::<'_, C>::set_up_channels();
-                let webview_actor = actor::webview::WebviewActor::new(
-                    conn,
-                    svg.1,
-                    h.webview_tx.clone(),
-                    h.webview_tx.subscribe(),
-                    h.editor_tx.clone(),
-                    h.renderer_tx.clone(),
-                );
+                let (frames, receiver) = mpsc::unbounded_channel();
+                let webview_actor = actor::webview::WebviewActor::new(conn, receiver, &h);
                 match h.format {
                     ExportTarget::Paged => {
                         let render_actor = actor::render::RenderActor::new(
                             h.renderer_tx.subscribe(),
                             h.doc_sender.clone(),
                             h.editor_tx.clone(),
-                            svg.0,
+                            frames,
                             h.webview_tx,
+                            options.outline,
                         );
                         tokio::spawn(render_actor.run());
-                        let outline_render_actor = actor::render::OutlineRenderActor::new(
-                            h.renderer_tx.subscribe(),
-                            h.doc_sender.clone(),
-                            h.editor_tx.clone(),
-                            h.span_interner,
-                        );
-                        tokio::spawn(outline_render_actor.run());
+                        editor_outline.call_once(|| {
+                            let actor = actor::render::OutlineRenderActor::new(
+                                h.renderer_tx.subscribe(),
+                                h.doc_sender,
+                                h.editor_tx,
+                                h.span_interner,
+                            );
+                            tokio::spawn(actor.run());
+                        });
                     }
                     ExportTarget::Html => {
                         let html_render_actor = HtmlRenderActor::new(
                             h.renderer_tx.subscribe(),
                             h.doc_sender.clone(),
-                            svg.0,
+                            frames,
                         );
                         tokio::spawn(html_render_actor.run());
                     }
@@ -220,16 +253,8 @@ impl Previewer {
                     }
                 }
 
-                struct FinallySend(mpsc::UnboundedSender<()>);
-                impl Drop for FinallySend {
-                    fn drop(&mut self) {
-                        let _ = self.0.send(());
-                    }
-                }
-
-                let _send = FinallySend(alive_tx);
                 webview_actor.run().await;
-            })
+            }
         };
 
         let data_plane_handle = tokio::spawn(async move {
@@ -273,6 +298,7 @@ type BroadcastChannel<T> = (broadcast::Sender<T>, broadcast::Receiver<T>);
 
 pub struct PreviewBuilder {
     config: PreviewConfig,
+    controller_attached: Option<tokio::sync::watch::Receiver<bool>>,
     shutdown_tx: Option<mpsc::Sender<()>>,
     renderer_mailbox: BroadcastChannel<RenderActorRequest>,
     editor_conn: MpScChannel<EditorActorRequest>,
@@ -286,6 +312,7 @@ impl PreviewBuilder {
     pub fn new(config: PreviewConfig) -> Self {
         Self {
             config,
+            controller_attached: None,
             shutdown_tx: None,
             renderer_mailbox: broadcast::channel(1024),
             editor_conn: mpsc::unbounded_channel(),
@@ -297,6 +324,13 @@ impl PreviewBuilder {
 
     pub fn with_shutdown_tx(mut self, shutdown_tx: mpsc::Sender<()>) -> Self {
         self.shutdown_tx = Some(shutdown_tx);
+        self
+    }
+
+    /// Standalone previews can receive a controller after opening the viewer.
+    /// Do not queue a source jump for an editor that attaches later.
+    pub fn with_controller_status(mut self, attached: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.controller_attached = Some(attached);
         self
     }
 
@@ -315,6 +349,7 @@ impl PreviewBuilder {
     pub async fn build<T: EditorServer>(self, conn: ControlPlaneTx, server: Arc<T>) -> Previewer {
         let PreviewBuilder {
             config,
+            controller_attached,
             shutdown_tx,
             renderer_mailbox,
             editor_conn: (editor_tx, editor_rx),
@@ -341,6 +376,7 @@ impl PreviewBuilder {
 
         // Delayed data plane binding
         let data_plane = DataPlane {
+            controller_attached,
             format: config.format,
             span_interner: span_interner.clone(),
             webview_tx: webview_tx.clone(),
@@ -598,6 +634,7 @@ impl CompileWatcher {
 
 #[derive(Clone)]
 struct DataPlane {
+    controller_attached: Option<tokio::sync::watch::Receiver<bool>>,
     format: ExportTarget,
     span_interner: SpanInterner,
     webview_tx: broadcast::Sender<WebviewActorRequest>,

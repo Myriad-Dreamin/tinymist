@@ -49,7 +49,7 @@ tracing.workspace = true
 ttf-parser.workspace = true
 vello.workspace = true
 winit.workspace = true
-xilem.workspace = true
+xilem = { workspace = true, features = ["text"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { workspace = true, features = [
