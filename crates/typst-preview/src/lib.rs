@@ -25,6 +25,7 @@ use tinymist_std::error::IgnoreLogging;
 use tinymist_std::typst::TypstDocument;
 use tinymist_task::ExportTarget;
 use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinSet;
 use typst::{introspection::PagedPosition, syntax::Span};
 
 use crate::actor::editor::{EditorActor, EditorActorRequest};
@@ -158,26 +159,22 @@ impl Previewer {
         let idle_timeout = reflexo_typst::time::Duration::from_secs(5);
         let (conn_handler, shutdown_tx, mut shutdown_data_plane_rx) =
             self.data_plane_resources.take().unwrap();
-        let (alive_tx, mut alive_rx) = mpsc::unbounded_channel::<()>();
 
         let recv = move |conn| {
             let h = conn_handler.clone();
-            let alive_tx = alive_tx.clone();
-            tokio::spawn(async move {
-                let conn: C = caster(conn.await).unwrap();
+            async move {
+                let conn: C = caster(conn.await)?;
                 tokio::pin!(conn);
 
                 if h.enable_partial_rendering {
                     conn.send(WsMessage::Binary("partial-rendering,true".into()))
-                        .await
-                        .log_error("SendPartialRendering");
+                        .await?;
                 }
                 if !h.invert_colors.is_empty() {
                     conn.send(WsMessage::Binary(
                         format!("invert-colors,{}", h.invert_colors).into(),
                     ))
-                    .await
-                    .log_error("SendInvertColor");
+                    .await?;
                 }
                 let actor::webview::Channels { svg } =
                     actor::webview::WebviewActor::<'_, C>::set_up_channels();
@@ -189,6 +186,9 @@ impl Previewer {
                     h.editor_tx.clone(),
                     h.renderer_tx.clone(),
                 );
+                // Each connection owns its subscriptions, including the outline
+                // renderer which has no frame channel to signal a disconnect.
+                let mut renderers = JoinSet::new();
                 match h.format {
                     ExportTarget::Paged => {
                         let render_actor = actor::render::RenderActor::new(
@@ -198,14 +198,14 @@ impl Previewer {
                             svg.0,
                             h.webview_tx,
                         );
-                        tokio::spawn(render_actor.run());
+                        renderers.spawn(render_actor.run());
                         let outline_render_actor = actor::render::OutlineRenderActor::new(
                             h.renderer_tx.subscribe(),
                             h.doc_sender.clone(),
                             h.editor_tx.clone(),
                             h.span_interner,
                         );
-                        tokio::spawn(outline_render_actor.run());
+                        renderers.spawn(outline_render_actor.run());
                     }
                     ExportTarget::Html => {
                         let html_render_actor = HtmlRenderActor::new(
@@ -213,45 +213,39 @@ impl Previewer {
                             h.doc_sender.clone(),
                             svg.0,
                         );
-                        tokio::spawn(html_render_actor.run());
+                        renderers.spawn(html_render_actor.run());
                     }
                     ExportTarget::Bundle => {
                         log::warn!("bundle export target is not supported by preview");
                     }
                 }
 
-                struct FinallySend(mpsc::UnboundedSender<()>);
-                impl Drop for FinallySend {
-                    fn drop(&mut self) {
-                        let _ = self.0.send(());
-                    }
-                }
-
-                let _send = FinallySend(alive_tx);
-                webview_actor.run().await;
-            })
+                webview_actor.run().await
+            }
         };
 
         let data_plane_handle = tokio::spawn(async move {
-            let mut alive_cnt = 0;
+            // Dropping the set on shutdown cancels even idle connections.
+            let mut connections = JoinSet::new();
             let mut shutdown_bell = tokio::time::interval(idle_timeout);
             loop {
                 if shutdown_tx.is_some() {
                     shutdown_bell.reset();
                 }
                 tokio::select! {
-                    Some(()) = shutdown_data_plane_rx.recv() => {
+                    _ = shutdown_data_plane_rx.recv() => {
                         log::info!("Data plane server shutdown");
                         return;
                     }
                     Some(stream) = streams.recv() => {
-                        alive_cnt += 1;
-                        tokio::spawn(recv(stream));
+                        connections.spawn(recv(stream));
                     },
-                    _ = alive_rx.recv() => {
-                        alive_cnt -= 1;
+                    Some(result) = connections.join_next() => {
+                        if let Some(result) = result.log_error("Preview connection task") {
+                            result.log_error("Preview connection");
+                        }
                     }
-                    _ = shutdown_bell.tick(), if alive_cnt == 0 && shutdown_tx.is_some() => {
+                    _ = shutdown_bell.tick(), if connections.is_empty() && shutdown_tx.is_some() => {
                         let shutdown_tx = shutdown_tx.expect("scheduled shutdown without shutdown_tx");
                         log::info!(
                             "Data plane server has been idle for {idle_timeout:?}, shutting down."
@@ -381,12 +375,139 @@ pub type SourceLocation = reflexo_typst::debug_loc::SourceLocation;
 
 #[cfg(test)]
 mod tests {
+    use std::pin::Pin;
     use std::sync::Arc;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
 
+    use futures::{FutureExt, Sink, SinkExt, Stream};
     use reflexo_vec2svg::IncrSvgDocServer;
     use tinymist_std::typst::{TypstDocument, TypstPagedDocument};
+    use tinymist_task::ExportTarget;
+    use tokio::sync::{broadcast, mpsc};
 
-    use super::{escape_html_text, protocol};
+    use super::{
+        ControlPlaneTx, EditorServer, Error, PreviewBuilder, PreviewConfig, WsMessage,
+        escape_html_text, protocol,
+    };
+    use crate::actor::webview::WebviewActor;
+
+    // Model a half-closed connection. Reads can still arrive after a broken pipe.
+    struct Socket {
+        incoming: mpsc::UnboundedReceiver<WsMessage>,
+        writes: usize,
+    }
+
+    impl Socket {
+        fn new(incoming: mpsc::UnboundedReceiver<WsMessage>) -> Self {
+            Self {
+                incoming,
+                writes: 0,
+            }
+        }
+    }
+
+    impl Stream for Socket {
+        type Item = Result<WsMessage, Error>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.incoming.poll_recv(cx).map(|msg| msg.map(Ok))
+        }
+    }
+
+    impl Sink<WsMessage> for Socket {
+        type Error = ();
+
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, _: WsMessage) -> Result<(), ()> {
+            self.writes += 1;
+            Err(())
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn broken_pipe_stops_webview_before_next_frame() {
+        let (_peer, rx) = mpsc::unbounded_channel();
+        let mut socket = Socket::new(rx).sink_map_err(|_| tinymist_std::error_once!("broken pipe"));
+        let (frames, incoming) = mpsc::unbounded_channel();
+        let (tx, mailbox) = broadcast::channel(1);
+        let actor = WebviewActor::new(
+            Pin::new(&mut socket),
+            incoming,
+            tx,
+            mailbox,
+            mpsc::unbounded_channel().0,
+            broadcast::channel(1).0,
+        );
+
+        frames.send(vec![1]).unwrap();
+        frames.send(vec![2]).unwrap();
+        assert!(matches!(actor.run().now_or_never(), Some(Err(_))));
+        assert_eq!(socket.get_ref().writes, 1);
+        assert!(frames.is_closed());
+    }
+
+    async fn check_renderer_cleanup(format: ExportTarget, stop_with_open_socket: bool) {
+        struct Editor;
+        impl EditorServer for Editor {}
+
+        let (control, _editor) = ControlPlaneTx::new(false);
+        let builder = PreviewBuilder::new(PreviewConfig {
+            format,
+            ..Default::default()
+        });
+        let render = builder.renderer_mailbox.0.clone();
+        let mut previewer = builder.build(control, Arc::new(Editor)).await;
+        let (streams, incoming) = mpsc::unbounded_channel();
+        previewer.start_data_plane(incoming, |rx| {
+            Ok(Socket::new(rx).sink_map_err(|_| tinymist_std::error_once!("broken pipe")))
+        });
+
+        let mut requests = render.subscribe();
+        let (peer, rx) = mpsc::unbounded_channel();
+        streams.send(std::future::ready(rx)).unwrap();
+        peer.send(WsMessage::Text("current".into())).unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(2), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(request.is_full_render());
+        drop(requests);
+        assert!(render.receiver_count() > 0);
+
+        if stop_with_open_socket {
+            previewer.stop().await;
+        } else {
+            drop(peer);
+        }
+        tokio::time::timeout(Duration::from_secs(2), render.closed())
+            .await
+            .expect("disconnected renderers still subscribed");
+        previewer.stop().await;
+        previewer.join().await;
+    }
+
+    #[tokio::test]
+    async fn websocket_eof_releases_renderers_without_another_edit() {
+        check_renderer_cleanup(ExportTarget::Paged, false).await;
+        check_renderer_cleanup(ExportTarget::Html, false).await;
+    }
+
+    #[tokio::test]
+    async fn stopping_preview_releases_connected_renderers() {
+        check_renderer_cleanup(ExportTarget::Paged, true).await;
+    }
 
     #[test]
     fn escapes_html_text_without_breaking_multibyte_code_points() {
