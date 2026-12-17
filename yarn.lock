@@ -776,6 +776,11 @@
   dependencies:
     csstype "^3.2.2"
 
+"@types/vscode@^1.94.0":
+  version "1.150.0"
+  resolved "https://registry.yarnpkg.com/@types/vscode/-/vscode-1.150.0.tgz#e5788deea94be05f9a2038998e33d466c0e60f83"
+  integrity sha512-1o/yKUmMS2GUkF7dJbALShRsZT95RmYYhHgv5SVwQOO4k9owlrYprooxuzMd5KqWiUkm4lTZd7URkVu5SbFFOQ==
+
 "@types/vscode@^1.97.0":
   version "1.105.0"
   resolved "https://registry.npmjs.org/@types/vscode/-/vscode-1.105.0.tgz#774c54cdb62409afeb0cb2a96f75c2e06ef3f97a"

@@ -57,16 +57,26 @@ export const pasteResourceKinds: Record<string, PasteResourceKind> = {
   ".ods": PasteResourceKind.Ods,
 };
 
+// `vscode.DocumentDropOrPasteEditKind` is only available starting VS Code 1.97.
+// The drag-and-drop / copy-and-paste feature is disabled when it is missing (see
+// `configureEditorAndLanguage` in `extension.shared.ts`), so guard the
+// initialization below to keep this module safe to import on older editors.
+const dropOrPasteEditKind = vscode.DocumentDropOrPasteEditKind as
+  | typeof vscode.DocumentDropOrPasteEditKind
+  | undefined;
+const pasteLinkEditKind = dropOrPasteEditKind?.Empty.append("typst", "link");
+
 /** Base kind for any sort of markdown link, including both path and media links */
-export const typstPasteLinkEditKind = vscode.DocumentDropOrPasteEditKind.Empty.append(
-  "typst",
-  "link",
-);
+export const typstPasteLinkEditKind = pasteLinkEditKind as vscode.DocumentDropOrPasteEditKind;
 
 /** Kind for normal markdown links, i.e. include "path/to/file.typ" */
-export const typstUriEditKind = typstPasteLinkEditKind.append("uri");
+export const typstUriEditKind = pasteLinkEditKind?.append(
+  "uri",
+) as vscode.DocumentDropOrPasteEditKind;
 
-export const typstImageEditKind = typstPasteLinkEditKind.append("image");
+export const typstImageEditKind = pasteLinkEditKind?.append(
+  "image",
+) as vscode.DocumentDropOrPasteEditKind;
 
 export const Mime = {
   textUriList: "text/uri-list",
