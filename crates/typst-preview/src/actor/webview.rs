@@ -77,40 +77,30 @@ where
         }
     }
 
-    pub async fn run(mut self) {
+    pub async fn run(mut self) -> Result<(), reflexo_typst::Error> {
         loop {
             tokio::select! {
                 Ok(msg) = self.mailbox.recv() => {
                     log::trace!("WebviewActor: received message from mailbox: {msg:?}");
-                    match msg {
-                        WebviewActorRequest::SrcToDocJump(jump_info) => {
-                            let msg = positions_req("jump", jump_info);
-                            self.webview_websocket_conn.send(WsMessage::Binary(msg.into()))
-                              .await.log_error("WebViewActor");
-                        }
-                        WebviewActorRequest::ViewportPosition(jump_info) => {
-                            let msg = position_req("viewport", jump_info);
-                            self.webview_websocket_conn.send(WsMessage::Binary(msg.into()))
-                              .await.log_error("WebViewActor");
-                        }
-                    }
+                    let msg = match msg {
+                        WebviewActorRequest::SrcToDocJump(info) => positions_req("jump", info),
+                        WebviewActorRequest::ViewportPosition(info) => position_req("viewport", info),
+                    };
+                    self.webview_websocket_conn.send(WsMessage::Binary(msg.into())).await?;
                 }
                 Some(svg) = self.svg_receiver.recv() => {
                     log::trace!("WebviewActor: received svg from renderer");
                     let _scope = typst_timing::TimingScope::new("webview_actor_send_svg");
-                    self.webview_websocket_conn.send(WsMessage::Binary(svg.into()))
-                    .await.log_error("WebViewActor");
+                    self.webview_websocket_conn.send(WsMessage::Binary(svg.into())).await?;
                 }
-                Some(msg) = self.webview_websocket_conn.next() => {
+                msg = self.webview_websocket_conn.next() => {
+                    let Some(msg) = msg else { break };
+                    let msg = msg?;
                     log::trace!("WebviewActor: received message from websocket: {msg:?}");
-                    let Ok(msg) = msg else {
-                        log::info!("WebviewActor: no more messages from websocket: {}", msg.unwrap_err());
-                      break;
-                    };
                     let msg = match msg {
                         WsMessage::Text(msg) => msg,
                         WsMessage::Ping(msg) => {
-                            let _ = self.webview_websocket_conn.send(WsMessage::Pong(msg)).await;
+                            self.webview_websocket_conn.send(WsMessage::Pong(msg)).await?;
                             continue;
                         },
                         WsMessage::Pong(..) => {
@@ -157,11 +147,9 @@ where
                         break;
                     }
                 }
-                else => {
-                    break;
-                }
             }
         }
         log::info!("WebviewActor: exiting");
+        Ok(())
     }
 }
