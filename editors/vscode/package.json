@@ -1488,6 +1488,12 @@
         "when": "resourceLangId == typst && editorTextFocus"
       },
       {
+        "command": "typst-preview.resetZoom",
+        "title": "%extension.tinymist.command.typst-preview.resetZoom%",
+        "description": "Reset the zoom of the focused preview so that the page fits the width again",
+        "enablement": "activeWebviewPanelId == 'typst-preview'"
+      },
+      {
         "command": "typst-preview.noteOutline",
         "title": "%extension.tinymist.command.typst-preview.noteOutline%",
         "description": "...",
@@ -1512,6 +1518,12 @@
         "key": "ctrl+k v",
         "mac": "cmd+k v",
         "when": "editorLangId == typst"
+      },
+      {
+        "command": "typst-preview.resetZoom",
+        "key": "ctrl+0",
+        "mac": "cmd+0",
+        "when": "activeWebviewPanelId == 'typst-preview' && !sideBarFocus && !panelFocus && !auxiliaryBarFocus"
       }
     ],
     "menus": {

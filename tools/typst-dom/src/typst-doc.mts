@@ -205,6 +205,14 @@ export class TypstDocumentContext<O = any> {
     }
   }
 
+  /// resets the user zoom, set by `installRescaleHandler`
+  private resetScaleHandler?: () => void;
+
+  /// Resets the user zoom, so that the page fits the width again
+  resetScale() {
+    this.resetScaleHandler?.();
+  }
+
   private installRescaleHandler() {
     // Ctrl+scroll and Ctrl+=/- rescaling
     // will disable auto resizing
@@ -218,7 +226,6 @@ export class TypstDocumentContext<O = any> {
       pageX: number | undefined,
       pageY: number | undefined,
     ) => {
-      const prevScaleRatio = this.currentScaleRatio;
       // Get wheel scroll direction and calculate new scale
       if (scrollDirection === -1) {
         // enlarge
@@ -226,19 +233,37 @@ export class TypstDocumentContext<O = any> {
           // already large than max factor
           return;
         } else {
-          this.currentScaleRatio = factors.filter((x) => x > this.currentScaleRatio).at(0)!;
+          setScaleRatio(factors.filter((x) => x > this.currentScaleRatio).at(0)!, pageX, pageY);
         }
       } else if (scrollDirection === 1) {
         // reduce
         if (this.currentScaleRatio <= factors.at(0)!) {
           return;
         } else {
-          this.currentScaleRatio = factors.filter((x) => x < this.currentScaleRatio).at(-1)!;
+          setScaleRatio(factors.filter((x) => x < this.currentScaleRatio).at(-1)!, pageX, pageY);
         }
-      } else {
-        // no y-axis scroll
+      }
+      // otherwise: no y-axis scroll
+    };
+
+    // Ctrl+0 resets the zoom: the page fits the width again
+    const resetScale = () => {
+      if (Math.abs(this.currentScaleRatio - 1) < 1e-5) {
         return;
       }
+      // retrieve dom state before any operation
+      this.cachedDOMState = this.retrieveDOMState();
+      setScaleRatio(1, undefined, undefined);
+    };
+    this.resetScaleHandler = resetScale;
+
+    const setScaleRatio = (
+      scaleRatio: number,
+      pageX: number | undefined,
+      pageY: number | undefined,
+    ) => {
+      const prevScaleRatio = this.currentScaleRatio;
+      this.currentScaleRatio = scaleRatio;
       const scrollFactor = this.currentScaleRatio / prevScaleRatio;
 
       // hide scrollbar if scale == 1
@@ -292,6 +317,10 @@ export class TypstDocumentContext<O = any> {
         } else if (event.key === "-") {
           event.preventDefault();
           doRescale(+1, undefined, undefined);
+          return false;
+        } else if (event.key === "0") {
+          event.preventDefault();
+          resetScale();
           return false;
         }
       }
@@ -520,6 +549,7 @@ export interface TypstDocument<T> {
   setPartialPageNumber(page: number): boolean;
   getPartialPageNumber(): number;
   setOutineData(outline: any): void;
+  resetScale(): void;
 }
 
 export function provideDoc<T extends TypstDocumentContext>(
@@ -588,6 +618,10 @@ export function provideDoc<T extends TypstDocumentContext>(
     setOutineData(outline: any) {
       this.impl.outline = outline;
       this.addViewportChange();
+    }
+
+    resetScale() {
+      this.impl.resetScale();
     }
   };
 }
