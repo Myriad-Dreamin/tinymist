@@ -153,6 +153,7 @@ export function previewActivate(context: vscode.ExtensionContext, isCompat: bool
     vscode.commands.registerCommand("typst-preview.browser-slide", launch("browser", "slide")),
     vscode.commands.registerCommand("tinymist.previewDev", launchDevPreview("doc")),
     vscode.commands.registerCommand("tinymist.previewDevSlide", launchDevPreview("slide")),
+    vscode.commands.registerCommand("typst-preview.resetZoom", resetPreviewZoom),
     ...(isCompat
       ? [
           vscode.commands.registerCommand("typst-preview.eject", ejectPreviewPanelCompat),
@@ -450,6 +451,14 @@ export async function openPreviewInWebView({
     panel,
     previewSource: previewer.source,
   };
+}
+
+/**
+ * Resets the zoom of the focused preview panel, so that the page fits the width again.
+ */
+function resetPreviewZoom() {
+  const panel = extensionState.getFocusingPreviewPanelContext()?.panel;
+  void panel?.webview.postMessage({ type: "resetZoom" });
 }
 
 /**
