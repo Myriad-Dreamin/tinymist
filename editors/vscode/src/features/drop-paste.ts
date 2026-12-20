@@ -416,7 +416,7 @@ class DropOrPasteContext<A extends DropPasteAction> {
     const strPath = `"${barStrPath}"`;
     let codeSnippet = strPath;
     const resourceKind: PasteResourceKind | undefined =
-      pasteResourceKinds[extname(dragFileUri.fsPath)];
+      pasteResourceKinds[extname(dragFileUri.fsPath).toLowerCase()];
     // todo: fetch latest version
     const additionalPkgs: [string, string, string | undefined][] = [];
     switch (resourceKind) {

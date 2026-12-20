@@ -135,6 +135,12 @@ export class Context {
     return await vscode.window.showTextDocument(doc);
   }
 
+  async activateTinymist(): Promise<void> {
+    const extension = vscode.extensions.getExtension("myriad-dreamin.tinymist");
+    assert.ok(extension, "Tinymist extension is unavailable");
+    await extension.activate();
+  }
+
   async completion<T extends CompResponse = CompResponse>(
     docUri: vscode.Uri,
     position: vscode.Position,
