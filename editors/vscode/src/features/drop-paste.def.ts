@@ -34,6 +34,7 @@ export const pasteResourceKinds: Record<string, PasteResourceKind> = {
   ".jpe": PasteResourceKind.BuiltinImage,
   ".jpg": PasteResourceKind.BuiltinImage,
   ".jpeg": PasteResourceKind.BuiltinImage,
+  ".pdf": PasteResourceKind.BuiltinImage,
   ".png": PasteResourceKind.BuiltinImage,
   ".psd": PasteResourceKind.BuiltinImage,
   ".svg": PasteResourceKind.BuiltinImage,
