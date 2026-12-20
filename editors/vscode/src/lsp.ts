@@ -7,6 +7,7 @@ import * as Is from "vscode-languageclient/lib/common/utils/is";
 import type { SymbolInformation, LanguageClientOptions } from "vscode-languageclient/node";
 import type { BaseLanguageClient as LanguageClient } from "vscode-languageclient";
 
+import { IContext } from "./context";
 import { HoverDummyStorage } from "./features/hover-storage";
 import type { HoverTmpStorage } from "./features/hover-storage.tmp";
 import { extensionState } from "./state";
@@ -665,7 +666,7 @@ export class LanguageState {
       const doc =
         vscode.workspace.textDocuments.find((doc) => doc.uri.fsPath === jump.filepath) ||
         (await vscode.workspace.openTextDocument(jump.filepath));
-      const col = affiliatedColumn || getSensibleTextEditorColumn();
+      const col = IContext.previewColumn(doc) ?? affiliatedColumn ?? getSensibleTextEditorColumn();
       const editor = await vscode.window.showTextDocument(doc, col);
       const startPosition = new vscode.Position(jump.start[0], jump.start[1]);
       const endPosition = new vscode.Position(jump.end[0], jump.end[1]);
