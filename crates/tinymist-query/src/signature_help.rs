@@ -3,6 +3,7 @@ use typst_shim::syntax::LinkedNodeExt;
 use crate::{
     SemanticRequest,
     adt::interner::Interned,
+    analysis::has_bound_self,
     prelude::*,
     syntax::{ArgClass, SyntaxContext, classify_context, classify_syntax},
 };
@@ -37,12 +38,14 @@ impl SemanticRequest for SignatureHelpRequest {
             return None;
         };
 
-        let syntax = classify_syntax(callee, cursor)?;
+        let syntax = classify_syntax(callee.clone(), cursor)?;
         let def = ctx.def_of_syntax_or_dyn(&source, syntax)?;
         let sig = ctx.sig_of_def(def.clone())?;
         crate::log_debug_ct!("got signature {sig:?}");
 
-        let param_shift = sig.param_shift();
+        // Hides the `self` parameter that is already passed by the receiver.
+        let bound_self = has_bound_self(ctx.shared(), &source, &callee, &sig) as usize;
+        let param_shift = sig.param_shift() + bound_self;
         let mut active_parameter = None;
 
         let mut label = def.name().as_ref().to_owned();
@@ -52,7 +55,7 @@ impl SemanticRequest for SignatureHelpRequest {
 
         let mut real_offset = 0;
         let focus_name = OnceLock::new();
-        for (idx, (param, ty)) in sig.params().enumerate() {
+        for (idx, (param, ty)) in sig.params().enumerate().skip(bound_self) {
             if is_set && !param.attrs.settable {
                 continue;
             }
@@ -103,8 +106,8 @@ impl SemanticRequest for SignatureHelpRequest {
         }
 
         if matches!(target, ArgClass::Positional { .. }) {
-            active_parameter =
-                active_parameter.map(|x| x.min(sig.primary().pos_size().saturating_sub(1)));
+            let pos_size = sig.primary().pos_size() - bound_self;
+            active_parameter = active_parameter.map(|x| x.min(pos_size.saturating_sub(1)));
         }
 
         crate::log_debug_ct!("got signature info {label} {params:?}");

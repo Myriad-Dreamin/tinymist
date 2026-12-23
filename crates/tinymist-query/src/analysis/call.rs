@@ -1,8 +1,11 @@
 //! Hybrid analysis for function calls.
 
-use super::Signature;
+use tinymist_derive::BindTyCtx;
+
 use super::prelude::*;
+use super::{SharedContext, Signature};
 use crate::analysis::{PrimarySignature, SignatureTarget, analyze_signature};
+use crate::ty::{DynTypeBounds, Iface, SelectChecker, TyCtx, TypeInfo, TypeInterface, TypeVar};
 
 /// Describes kind of a parameter.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +62,62 @@ pub fn call_parts<'a>(node: &LinkedNode<'a>) -> Option<(LinkedNode<'a>, LinkedNo
     }
 }
 
+/// Checks whether the first positional parameter of the signature is a `self`
+/// that is implicitly passed by a method call, e.g. `(1, 2).fold(..)`, but not
+/// `array.fold((1, 2), ..)`.
+pub(crate) fn has_bound_self(
+    ctx: &Arc<SharedContext>,
+    source: &Source,
+    callee: &LinkedNode,
+    sig: &Signature,
+) -> bool {
+    let Some(ast::Expr::FieldAccess(access)) = callee.cast::<ast::Expr>() else {
+        return false;
+    };
+    // The signature of `f.with` or `f.where` is the one of `f` itself.
+    if matches!(access.field().as_str(), "with" | "where") {
+        return false;
+    }
+    let first = sig.primary().get_pos(0);
+    if first.is_none_or(|param| param.name.as_ref() != "self") {
+        return false;
+    }
+
+    let info = ctx.type_check(source);
+    let mut checker = StaticFieldChecker {
+        info: &info,
+        is_static: false,
+    };
+    if let Some(ty) = info.type_of_span(access.target().span()) {
+        ty.select(&access.field().get().into(), true, &mut checker);
+    }
+
+    !checker.is_static
+}
+
+/// Checks whether a field is selected from a scope or a dictionary, instead of
+/// being a method of the receiver.
+#[derive(BindTyCtx)]
+#[bind(info)]
+struct StaticFieldChecker<'a> {
+    info: &'a TypeInfo,
+    is_static: bool,
+}
+
+impl SelectChecker for StaticFieldChecker<'_> {
+    fn select(&mut self, iface: Iface, key: &StrRef, _pol: bool) {
+        self.is_static |= match iface {
+            Iface::TypeType { .. }
+            | Iface::Func { .. }
+            | Iface::Module { .. }
+            | Iface::ModuleVal { .. } => true,
+            Iface::Dict(dict) => dict.field_by_name(key).is_some(),
+            Iface::Value { val, .. } => val.contains(key),
+            _ => false,
+        };
+    }
+}
+
 // todo: cache call
 /// Analyzes a function call.
 #[typst_macros::time(span = node.span())]
@@ -87,7 +146,7 @@ pub fn analyze_call_no_cache(
 ) -> Option<CallInfo> {
     let signature = analyze_signature(
         ctx.shared(),
-        SignatureTarget::SyntaxFast(source, callee_node.span()),
+        SignatureTarget::SyntaxFast(source.clone(), callee_node.span()),
     )?;
     log::trace!("got signature {signature:?}");
 
@@ -196,6 +255,10 @@ pub fn analyze_call_no_cache(
         signature: signature.primary().clone(),
     };
     pos_builder.advance(&mut info, None);
+
+    if has_bound_self(ctx.shared(), &source, &callee_node, &signature) {
+        pos_builder.advance(&mut info, None);
+    }
 
     for args in signature.bindings().iter().rev() {
         for _arg in args.items.iter().filter(|arg| arg.name.is_none()) {

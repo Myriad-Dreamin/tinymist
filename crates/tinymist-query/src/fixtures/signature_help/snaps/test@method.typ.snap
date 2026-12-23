@@ -1,0 +1,35 @@
+---
+source: crates/tinymist-query/src/signature_help.rs
+description: "signature help on ).fold(0, |/* loc 0, "
+expression: "JsonRepr::new_redacted(result, &REDACT_LOC)"
+input_file: crates/tinymist-query/src/fixtures/signature_help/method.typ
+---
+{
+ "activeSignature": 0,
+ "signatures": [
+  {
+   "activeParameter": 1,
+   "documentation": {
+    "kind": "markdown",
+    "value": "Folds all items into a single value using an accumulator function.\n\n```typ\n#let array = (1, 2, 3, 4)\n#array.fold(0, (acc, x) => acc + x)\n```"
+   },
+   "label": "fold(init: any, folder: function) -> any",
+   "parameters": [
+    {
+     "documentation": {
+      "kind": "markdown",
+      "value": "The initial value to start with."
+     },
+     "label": "init:"
+    },
+    {
+     "documentation": {
+      "kind": "markdown",
+      "value": "The folding function. Must have two parameters: One for the accumulated value and one for an item."
+     },
+     "label": "folder:"
+    }
+   ]
+  }
+ ]
+}
