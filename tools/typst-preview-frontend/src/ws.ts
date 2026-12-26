@@ -15,7 +15,7 @@ import { RenderSession } from "@myriaddreamin/typst.ts/dist/esm/renderer.mjs";
 import { WebSocketSubject, webSocket } from "rxjs/webSocket";
 import { Subject, Subscription, buffer, debounceTime, fromEvent, tap } from "rxjs";
 import { replaceWithHtmlPreviewDocument } from "./html-preview";
-import { setPagedLinkDescriptions } from "./link-hover";
+import { installPagedLinkHover, setPagedLinkDescriptions } from "./link-hover";
 export { PreviewMode } from "typst-dom/typst-doc.mjs";
 
 // for debug propose
@@ -69,6 +69,8 @@ export async function wsMain({ url, previewMode, isContentPreview }: WsArgs) {
         };
       },
     });
+
+    svgDoc.impl.disposeList.push(installPagedLinkHover(hookedElem, kModule));
 
     // drag (panal resizing) -> rescaling
     // window.onresize = () => svgDoc.rescale();

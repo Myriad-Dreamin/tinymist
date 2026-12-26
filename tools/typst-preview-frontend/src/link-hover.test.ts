@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { replaceWithHtmlPreviewDocument } from "./html-preview";
 import { addLinkTitles } from "./link-hover";
+import { installLinkPopup, type LinkPreview } from "./link-popup";
+import { htmlExcerpt } from "./link-region";
+import type { RenderSession } from "@myriaddreamin/typst.ts/dist/esm/renderer.mjs";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const HTML_NS = "http://www.w3.org/1999/xhtml";
@@ -12,6 +15,8 @@ class MockText {
 
 class MockElement {
   readonly nodeType = 1;
+  nextElementSibling?: MockElement;
+  className = "";
   readonly attrs = new Map<string, string>();
   readonly childNodes: Array<MockElement | MockText> = [];
   setAttributeCount = new Map<string, number>();
@@ -54,8 +59,16 @@ class MockElement {
     this.setAttributeCount.set(name, (this.setAttributeCount.get(name) ?? 0) + 1);
   }
 
+  removeAttribute(name: string) {
+    this.attrs.delete(name);
+  }
+
   prepend(node: MockElement): void {
     this.childNodes.unshift(node);
+  }
+
+  append(child: MockElement | string): void {
+    this.childNodes.push(typeof child === "string" ? new MockText(child) : child);
   }
 
   querySelector(selector: string): MockElement | null {
@@ -110,6 +123,10 @@ class MockDocument {
     return new MockElement(this, namespaceURI, tagName);
   }
 
+  createElement(tagName: string) {
+    return this.el(tagName);
+  }
+
   querySelectorAll(selector: string): MockElement[] {
     return this.root.querySelectorAll(selector);
   }
@@ -133,7 +150,69 @@ class MockDocument {
   }
 }
 
+describe("HTML link region", () => {
+  it("includes context after a heading without copying active content or IDs", () => {
+    const doc = new MockDocument();
+    const heading = doc.el("h2", { id: "intro" }, ["Introduction"]);
+    heading.nextElementSibling = doc.el("p", {}, [
+      doc.el("a", { href: "https://example.org" }, ["Read on"]),
+      doc.el("script", {}, ["unwanted"]),
+      doc.el("style", {}, ["p { color: red }"]),
+      doc.el("img", { src: "https://example.org/remote.png", alt: "Image" }),
+    ]);
+    const result = htmlExcerpt(heading as unknown as Element)!;
+    expect(result.textContent).toBe("IntroductionRead onImage");
+    expect(result.querySelector("h2")?.hasAttribute("id")).toBe(false);
+    expect(result.querySelector("a")).toBeNull();
+    expect(result.querySelector("img")).toBeNull();
+  });
+
+  it("retains figure content alongside its caption", () => {
+    const doc = new MockDocument();
+    const figure = doc.el("figure", {}, [
+      doc.el("table", {}, [doc.el("tr", {}, [doc.el("td", {}, ["Data"])])]),
+      doc.el("figcaption", {}, ["Table 1"]),
+    ]);
+    const result = htmlExcerpt(figure as unknown as Element)!;
+    expect(result.querySelector("td")?.textContent).toBe("Data");
+    expect(result.querySelector("figcaption")?.textContent).toBe("Table 1");
+  });
+});
+
 describe("addLinkTitles", () => {
+  it("uses the latest destination on reused links and leaves authored links alone", () => {
+    const doc = new MockDocument();
+    const previews = new WeakMap<Element, LinkPreview>();
+    const attrs = {
+      "xlink:href": "#",
+      onclick: "handleTypstLocation(this, 2, 10, 30); return false",
+    };
+    const anchor = doc.el("a", attrs, [], SVG_NS);
+    const authored = doc.el("a", attrs, [doc.el("title", {}, ["Custom"], SVG_NS)], SVG_NS);
+    const fragment = doc.el("a", { href: "#sec%201" });
+    const target = doc.el("h2", { id: "sec 1" }, ["Heading"]);
+    doc.root.childNodes.push(anchor, authored, fragment, target);
+    const prepare = (text: string) =>
+      addLinkTitles(doc as unknown as Document, { "2, 10, 30": [text] }, previews);
+    prepare("First");
+    prepare("Updated");
+    expect(previews.get(anchor as unknown as Element)).toEqual({
+      destination: { page: 2, x: 10, y: 30 },
+      title: "Page 2\nUpdated",
+    });
+    expect(anchor.getAttribute("aria-label")).toBe("Page 2\nUpdated");
+    expect(anchor.querySelector("title")).toBeNull();
+    expect(previews.has(authored as unknown as Element)).toBe(false);
+    expect(previews.get(fragment as unknown as Element)?.destination).toBe(target);
+    expect(fragment.getAttribute("title")).toBeNull();
+    expect(fragment.getAttribute("aria-description")).toBe("#sec%201\nHeading");
+    anchor.setAttribute("xlink:href", "https://example.org");
+    prepare("External");
+    expect(anchor.hasAttribute("aria-label")).toBe(false);
+    expect(previews.has(anchor as unknown as Element)).toBe(false);
+    expect(anchor.querySelector("title")?.textContent).toBe("https://example.org");
+  });
+
   it("adds and incrementally updates SVG link tooltips while preserving author titles", () => {
     const doc = new MockDocument();
     const external = doc.el("a", { "xlink:href": "https://example.com" }, [], SVG_NS);
@@ -236,6 +315,94 @@ describe("addLinkTitles", () => {
   });
 });
 
+describe("link popup lifecycle", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("cancels quick hovers, falls back to text and ignores renders that finish after dismissal", async () => {
+    vi.useFakeTimers();
+    const doc = new MockDocument();
+    const shadow = doc.el("div");
+    const remove = vi.fn();
+    const append = vi.fn();
+    vi.stubGlobal(
+      "window",
+      Object.assign(new EventTarget(), {
+        innerWidth: 400,
+        innerHeight: 600,
+        devicePixelRatio: 1,
+        setTimeout,
+        clearTimeout,
+      }),
+    );
+    vi.stubGlobal("document", {
+      body: { append },
+      createElement: (tag: string) =>
+        Object.assign(doc.el(tag), {
+          style: {},
+          attachShadow: () => shadow,
+          remove,
+          getContext: () => ({ getImageData: () => ({ data: [], width: 0, height: 0 }) }),
+        }),
+    });
+    const anchor = Object.assign(new EventTarget(), {
+      closest: () => anchor,
+      contains: (node: unknown) => node === anchor,
+      isConnected: true,
+      getBoundingClientRect: () => ({ left: 10, right: 50, top: 20, bottom: 40 }),
+    }) as unknown as HTMLElement;
+    let finish!: () => void;
+    const renderCanvas = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const retrievePagesInfo = vi.fn<() => { width: number; height: number }[]>(() => []);
+    const popup = installLinkPopup(anchor, {
+      retrievePagesInfo,
+      renderCanvas,
+    } as unknown as RenderSession);
+    popup.previews.set(anchor, {
+      destination: { page: 2, x: 72, y: 600 },
+      title: "Page 2\nHeading",
+    });
+
+    anchor.dispatchEvent(new Event("pointerover"));
+    anchor.dispatchEvent(new Event("pointerout"));
+    await vi.runAllTimersAsync();
+    expect(retrievePagesInfo).not.toHaveBeenCalled();
+
+    anchor.dispatchEvent(new Event("pointerover"));
+    await vi.runAllTimersAsync();
+    expect(append).toHaveBeenCalledTimes(1);
+    expect(shadow.textContent).toContain("Page 2\nHeading");
+    window.dispatchEvent(Object.assign(new Event("keydown"), { key: "Escape" }));
+    expect(remove).toHaveBeenCalledOnce();
+
+    retrievePagesInfo.mockReturnValue([
+      { width: 200, height: 250 },
+      { width: 600, height: 840 },
+    ]);
+    anchor.dispatchEvent(new Event("pointerover"));
+    await vi.runAllTimersAsync();
+    expect(renderCanvas).toHaveBeenCalledWith(
+      expect.objectContaining({
+        pageOffset: 1,
+        window: expect.objectContaining({ lo: expect.objectContaining({ x: 0 }) }),
+      }),
+    );
+    popup.dispose();
+    finish();
+    anchor.dispatchEvent(new Event("pointerover"));
+    await vi.runAllTimersAsync();
+    expect(renderCanvas).toHaveBeenCalledOnce();
+    expect(append).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("replaceWithHtmlPreviewDocument", () => {
   afterEach(() => vi.unstubAllGlobals());
 
@@ -276,6 +443,7 @@ describe("replaceWithHtmlPreviewDocument", () => {
     ]);
 
     const fakeDocument = {
+      body: new EventTarget(),
       documentElement: { scrollWidth: 100, scrollHeight: 200 },
       readyState: "complete",
       open() {},
@@ -291,6 +459,8 @@ describe("replaceWithHtmlPreviewDocument", () => {
     vi.stubGlobal("WebSocket", FakeWebSocket);
     vi.stubGlobal("document", fakeDocument);
     vi.stubGlobal("window", {
+      addEventListener() {},
+      clearTimeout,
       innerWidth: 100,
       innerHeight: 100,
       scrollX: 0,

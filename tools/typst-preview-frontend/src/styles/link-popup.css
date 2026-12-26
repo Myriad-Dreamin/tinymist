@@ -1,0 +1,102 @@
+:host {
+  all: initial;
+  position: fixed;
+  display: block;
+  z-index: 2147483647;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+  border-radius: 8px;
+  background: white;
+  color: #23272c;
+  box-shadow:
+    0 0 0 1px #0002,
+    0 5px 20px #0003;
+  font:
+    14px/1.45 system-ui,
+    sans-serif;
+}
+
+header {
+  box-sizing: border-box;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 12px;
+  background: var(--typst-preview-toolbar-bg-color, #f2f4f6);
+  color: var(--typst-preview-toolbar-fg-color, #23272c);
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+header span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0.85;
+}
+
+.typst-link-region {
+  position: relative;
+  overflow: hidden;
+  margin: auto;
+}
+
+.typst-link-region canvas {
+  position: absolute;
+}
+
+.inverted canvas {
+  filter: invert(0.933333) hue-rotate(180deg);
+}
+
+.typst-link-region span {
+  position: absolute;
+  transform: translate(-100%, -25%);
+  border: 5px solid transparent;
+  border-left: 7px solid #19968f;
+}
+
+.excerpt,
+.fallback {
+  padding: 12px 16px;
+  overflow-wrap: anywhere;
+}
+
+.fallback {
+  white-space: pre-line;
+}
+
+.excerpt {
+  font: 16px/1.45 serif;
+}
+
+.excerpt :first-child {
+  margin-top: 0;
+}
+
+.excerpt :last-child {
+  margin-bottom: 0;
+}
+
+figure {
+  margin: 0;
+  text-align: center;
+}
+
+img {
+  max-width: 100%;
+  max-height: min(360px, 40vh);
+  vertical-align: middle;
+}
+
+table {
+  border-collapse: collapse;
+  margin: auto;
+}
+
+td,
+th {
+  padding: 2px 6px;
+  border: 1px solid #0003;
+}

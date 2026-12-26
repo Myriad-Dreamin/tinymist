@@ -1,4 +1,5 @@
 import { addLinkTitles } from "./link-hover";
+import { installLinkPopup } from "./link-popup";
 
 const HTML_PREVIEW_SCROLL_KEY = "tinymist-html-preview-scroll";
 
@@ -37,14 +38,18 @@ function restoreHtmlPreviewScroll() {
   }
 }
 
+let popup: ReturnType<typeof installLinkPopup> | undefined;
+
 function writeHtmlPreviewDocument(html: string) {
+  popup?.dispose();
   storeHtmlPreviewScroll();
   document.open();
   document.write(html);
   document.close();
 
   const finish = () => {
-    addLinkTitles(document);
+    popup = installLinkPopup(document.body);
+    addLinkTitles(document, {}, popup.previews);
     requestAnimationFrame(() => requestAnimationFrame(restoreHtmlPreviewScroll));
   };
   if (document.readyState === "loading") {
