@@ -1,4 +1,11 @@
 use crate::ast::Node;
+use ecow::EcoString;
+
+/// Use a run longer than any backticks in the code, with a minimum of three for blocks.
+pub(super) fn backtick_delimiter(content: &str, minimum: usize) -> EcoString {
+    let longest = content.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    EcoString::from("`").repeat(minimum.max(longest + 1))
+}
 
 /// Check if the inline node contains a newline character recursively.
 pub(crate) fn node_contains_newline(node: &Node) -> bool {

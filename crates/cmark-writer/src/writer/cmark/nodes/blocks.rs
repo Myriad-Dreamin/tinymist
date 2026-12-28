@@ -4,7 +4,7 @@ use crate::ast::{TableAlignment, TaskListStatus};
 use crate::error::{WriteError, WriteResult};
 use ecow::EcoString;
 
-use super::super::utils::table_contains_block_elements;
+use super::super::utils::{backtick_delimiter, table_contains_block_elements};
 use super::super::CommonMarkWriter;
 
 impl CommonMarkWriter {
@@ -179,20 +179,7 @@ impl CommonMarkWriter {
                 self.buffer.push_str(&indented);
             }
             CodeBlockType::Fenced => {
-                let max_backticks = content
-                    .chars()
-                    .fold((0, 0), |(max, current), c| {
-                        if c == '`' {
-                            (max.max(current + 1), current + 1)
-                        } else {
-                            (max, 0)
-                        }
-                    })
-                    .0;
-
-                let fence_len = std::cmp::max(max_backticks + 1, 3);
-                let fence = "`".repeat(fence_len);
-
+                let fence = backtick_delimiter(content, 3);
                 self.write_str(&fence)?;
                 if let Some(lang) = language {
                     self.write_str(lang)?;

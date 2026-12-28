@@ -45,6 +45,9 @@ fn autolink_preserves_url() {
 #[test]
 fn inline_code_preserves_backtick_runs() {
     for (content, expected) in [
+        ("a\r\nb\rc", "`a b c`"),
+        ("\na\n", "`  a  `"),
+        ("  ", "`  `"),
         ("a ` b", "``a ` b``"),
         ("``a``", "``` ``a`` ```"),
         ("`", "`` ` ``"),
@@ -52,6 +55,16 @@ fn inline_code_preserves_backtick_runs() {
     ] {
         assert_eq!(render(&Node::InlineCode(content.into())), expected);
     }
+}
+
+#[test]
+fn multiline_inline_code_cannot_open_a_fence() {
+    let document = Node::Document(vec![
+        Node::Paragraph(vec![Node::InlineCode("a\nb``c".into())]),
+        Node::Paragraph(vec![Node::Text("After".into())]),
+    ]);
+
+    assert_eq!(render(&document), "```a b``c```\n\nAfter\n");
 }
 
 #[test]

@@ -3,7 +3,7 @@ use crate::error::{WriteError, WriteResult};
 use crate::writer::html::{HtmlWriter, HtmlWriterOptions};
 use ecow::EcoString;
 
-use super::super::utils::{escape_str, CommonMarkEscapes};
+use super::super::utils::{backtick_delimiter, escape_str, CommonMarkEscapes};
 use super::super::CommonMarkWriter;
 
 impl CommonMarkWriter {
@@ -20,26 +20,27 @@ impl CommonMarkWriter {
 
     /// Write inline code with a delimiter longer than any backtick run in the content.
     pub(crate) fn write_code_content(&mut self, content: &str) -> WriteResult<()> {
-        let max_backticks = content.split(|c| c != '`').map(str::len).max().unwrap_or(0);
-        if max_backticks == 0 {
-            self.write_char('`')?;
-            self.write_str(content)?;
-            return self.write_char('`');
-        }
-
-        let delimiter = "`".repeat(max_backticks + 1);
+        // A line break after three opening backticks can start a fenced block.
+        let normalized;
+        let content = if content.contains(['\r', '\n']) {
+            normalized = content.replace("\r\n", " ").replace(['\r', '\n'], " ");
+            normalized.as_str()
+        } else {
+            content
+        };
+        let delimiter = backtick_delimiter(content, 1);
+        // CommonMark strips one space at each end, except for all-space spans.
         let pad = content.starts_with('`')
             || content.ends_with('`')
-            || (content.starts_with([' ', '\r', '\n']) && content.ends_with([' ', '\r', '\n']));
+            || (content.starts_with(' ')
+                && content.ends_with(' ')
+                && !content.trim_matches(' ').is_empty());
+        let padding = if pad { " " } else { "" };
 
         self.write_str(&delimiter)?;
-        if pad {
-            self.write_char(' ')?;
-        }
+        self.write_str(padding)?;
         self.write_str(content)?;
-        if pad {
-            self.write_char(' ')?;
-        }
+        self.write_str(padding)?;
         self.write_str(&delimiter)
     }
 
