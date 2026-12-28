@@ -3,7 +3,12 @@
 
 import * as vscode from "vscode";
 import * as path from "path";
-import { getDesiredNewFilePath, PasteResourceProvider } from "../../features/drop-paste";
+import { CancellationToken } from "vscode-languageclient";
+import {
+  DropProvider,
+  getDesiredNewFilePath,
+  PasteResourceProvider,
+} from "../../features/drop-paste";
 import type { Context } from ".";
 
 export async function getTests(ctx: Context) {
@@ -11,11 +16,7 @@ export async function getTests(ctx: Context) {
   const baseUri = workspaceCtx.workspaceUri();
 
   const prepareMain = async (mainPath: string) => {
-    const uri = workspaceCtx.workspaceUri();
-    const mainUrl = vscode.Uri.joinPath(uri, mainPath);
-
-    console.log("Start file test on ", mainUrl.fsPath);
-    const editor = await workspaceCtx.openDocument(mainUrl);
+    const editor = await workspaceCtx.openDocument(vscode.Uri.joinPath(baseUri, mainPath));
     await ctx.activateTinymist();
     return editor;
   };
@@ -43,8 +44,31 @@ export async function getTests(ctx: Context) {
       pngTest(editor.document.uri, "$root/assets/$dir/$name", "assets/main/test.png"),
     );
   });
-  await workspaceCtx.suite("pasteResource", async (suite) => {
+  await workspaceCtx.suite("drop and paste", async (suite) => {
     const editor = await prepareMain("main.typ");
+    suite.addTest("drop a mixed-case PDF as an image without renaming it", async () => {
+      const { document } = editor;
+      const pdf = vscode.Uri.joinPath(baseUri, "Figure.PdF");
+      const file = new vscode.DataTransferItem(undefined);
+      file.asFile = () => ({ name: "Figure.PdF", uri: pdf, data: async () => new Uint8Array() });
+      for (const [mime, item] of [
+        ["text/uri-list", new vscode.DataTransferItem(pdf.toString())],
+        ["application/pdf", file],
+      ] as const) {
+        const data = new vscode.DataTransfer();
+        data.set(mime, item);
+        const edits = await new DropProvider().provideDocumentDropEdits(
+          document,
+          document.positionAt(document.getText().length),
+          data,
+          CancellationToken.None,
+        );
+        ctx
+          .expect(edits?.[0].additionalEdit?.get(document.uri)[0].newText, mime)
+          .to.equal('#image("Figure.PdF")');
+      }
+    });
+
     const paste = async (transfer: vscode.DataTransfer) => {
       const source = new vscode.CancellationTokenSource();
       try {

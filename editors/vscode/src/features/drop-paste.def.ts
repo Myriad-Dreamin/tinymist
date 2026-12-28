@@ -75,6 +75,7 @@ export const Mime = {
 } as const;
 
 export const typstSupportedMimes = new Set([
+  "application/pdf",
   "image/avif",
   "image/bmp",
   "image/gif",
