@@ -185,12 +185,7 @@ impl tinymist_preview::CompileView for PreviewCompileView {
         };
 
         let source = world.source(span.id()?).ok()?;
-        let mut range = source.find(span)?.range();
-        if let Some(off) = offset {
-            if off < range.len() {
-                range.start += off;
-            }
-        }
+        let range = source_range(&source, span, offset)?;
 
         // todo: resolve untitled uri.
         let filepath = world.path_for_id(span.id()?).ok()?.to_err().ok()?;
@@ -199,5 +194,33 @@ impl tinymist_preview::CompileView for PreviewCompileView {
             start: resolve_off(&source, range.start),
             end: resolve_off(&source, range.end),
         })
+    }
+}
+
+fn source_range(
+    source: &Source,
+    span: Span,
+    offset: Option<usize>,
+) -> Option<std::ops::Range<usize>> {
+    let mut range = source.find(span)?.range();
+    if let Some(off) = offset {
+        if off <= range.len() {
+            range.start += off;
+        }
+    }
+    Some(range)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_span_at_end() {
+        let source = Source::detached("hello");
+        assert_eq!(
+            source_range(&source, source.root().span(), Some(5)),
+            Some(5..5)
+        );
     }
 }
