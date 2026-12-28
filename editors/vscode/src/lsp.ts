@@ -380,15 +380,11 @@ export class LanguageState {
   interactCodeContext<Qs extends InteractCodeContextQuery[]>(
     documentUri: string | vscode.Uri,
     query: Qs,
-  ): Promise<InteractCodeContextResponses<Qs> | undefined> {
-    return tinymist.executeCommand("tinymist.interactCodeContext", [
-      {
-        textDocument: {
-          uri: typeof documentUri !== "string" ? documentUri.toString() : documentUri,
-        },
-        query,
-      },
-    ]);
+  ): Thenable<InteractCodeContextResponses<Qs> | undefined> {
+    return vscode.commands.executeCommand("tinymist.interactCodeContext", {
+      textDocument: { uri: documentUri.toString() },
+      query,
+    });
   }
 
   showLog() {

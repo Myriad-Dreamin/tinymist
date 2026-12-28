@@ -16,7 +16,7 @@ import {
   Schemes,
 } from "./drop-paste.def";
 import { IContext } from "../context";
-import { CodeContextQueryResult, tinymist } from "../lsp";
+import { tinymist } from "../lsp";
 
 export function dragAndDropActivate(context: IContext) {
   context.subscriptions.push(
@@ -353,22 +353,9 @@ class DropOrPasteContext<A extends DropPasteAction> {
       return;
     }
 
-    const res = await vscode.commands.executeCommand<
-      [{ mode: "math" | "markup" | "code" | "comment" | "string" | "raw" }]
-    >("tinymist.interactCodeContext", {
-      textDocument: {
-        uri: this.document.uri.toString(),
-      },
-      query: [
-        {
-          kind: "modeAt",
-          position: {
-            line: range.start.line,
-            character: range.start.character,
-          },
-        },
-      ],
-    });
+    const res = await tinymist.interactCodeContext(this.document.uri, [
+      { kind: "modeAt", position: range.start },
+    ]);
 
     const linkText = dragFileUri.toString();
     const wrappedText = this.document.getText(range);
@@ -469,22 +456,9 @@ class DropOrPasteContext<A extends DropPasteAction> {
         break;
     }
 
-    const res = await vscode.commands.executeCommand<
-      [{ mode: "math" | "markup" | "code" | "comment" | "string" | "raw" }]
-    >("tinymist.interactCodeContext", {
-      textDocument: {
-        uri: this.document.uri.toString(),
-      },
-      query: [
-        {
-          kind: "modeAt",
-          position: {
-            line: range.start.line,
-            character: range.start.character,
-          },
-        },
-      ],
-    });
+    const res = await tinymist.interactCodeContext(this.document.uri, [
+      { kind: "modeAt", position: range.start },
+    ]);
 
     let text = codeSnippet;
     switch (res?.[0]?.mode || undefined) {
@@ -621,12 +595,7 @@ export class NewFilePathGenerator {
     token: vscode.CancellationToken,
   ): Promise<{ readonly uri: vscode.Uri; readonly overwrite: boolean } | undefined> {
     const config = getCopyFileConfiguration(document);
-    const desiredPath = await getDesiredNewFilePath(
-      document.uri,
-      config.onPasteScript,
-      file,
-      (uri, code) => tinymist.interactCodeContext(uri, [{ kind: "pathAt", code, inputs: {} }]),
-    );
+    const desiredPath = await getDesiredNewFilePath(document.uri, config.onPasteScript, file);
 
     const root = vscode.Uri.joinPath(desiredPath, "..");
     const ext = extname(desiredPath.fsPath);
@@ -671,13 +640,14 @@ export async function getDesiredNewFilePath(
   uri: vscode.Uri,
   pasteScript: string,
   file: Pick<vscode.DataTransferFile, "name">,
-  getPathAt: (uri: vscode.Uri, code: string) => Promise<CodeContextQueryResult<any>[] | undefined>,
 ): Promise<vscode.Uri> {
   try {
-    const customized = await getPathAt(uri, pasteScript);
+    const customized = await tinymist.interactCodeContext(uri, [
+      { kind: "pathAt", code: pasteScript, inputs: {} },
+    ]);
 
     if (!customized || customized.length !== 1) {
-      throw new Error(`internal error: invalid code context response ${customized}`);
+      throw new Error("expected one paste path from tinymist.interactCodeContext");
     }
     const pathAt = customized[0];
     if ("error" in pathAt) {
@@ -693,9 +663,7 @@ export async function getDesiredNewFilePath(
     const newFileDir = vscode.Uri.file(path);
     const workspaceFolder = vscode.workspace.getWorkspaceFolder(newFileDir);
     if (!workspaceFolder) {
-      throw new Error(
-        `paste script would like to create a file in the directory, which is not in any workspace, got: ${newFileDir}, workspaces: ${vscode.workspace.workspaceFolders}`,
-      );
+      throw new Error(`paste path is outside the workspace: ${newFileDir.fsPath}`);
     }
 
     return vscode.Uri.joinPath(newFileDir, file.name);

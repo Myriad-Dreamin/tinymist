@@ -1,6 +1,5 @@
-// You can import and use all API from the 'vscode' module
-// as well as import your extension to test it
-
+import * as assert from "node:assert/strict";
+import { mock } from "node:test";
 import * as vscode from "vscode";
 import * as path from "path";
 import { CancellationToken } from "vscode-languageclient";
@@ -17,22 +16,18 @@ export async function getTests(ctx: Context) {
 
   const prepareMain = async (mainPath: string) => {
     const editor = await workspaceCtx.openDocument(vscode.Uri.joinPath(baseUri, mainPath));
-    await ctx.activateTinymist();
+    const extension = vscode.extensions.getExtension("myriad-dreamin.tinymist");
+    assert.ok(extension, "Tinymist extension is unavailable");
+    await extension.activate();
     return editor;
   };
 
-  const tit = (name: string) => async (uri: vscode.Uri, script: string, toBe: string) => {
-    const res = await getDesiredNewFilePath(uri, script, { name }, async (uri, code) =>
-      vscode.commands.executeCommand("tinymist.interactCodeContext", {
-        textDocument: { uri: uri.toString() },
-        query: [{ kind: "pathAt", code, inputs: {} }],
-      }),
-    );
+  const pngTest = async (uri: vscode.Uri, script: string, toBe: string) => {
+    const res = await getDesiredNewFilePath(uri, script, { name: "test.png" });
     const x = path.resolve(res.fsPath);
     const expected = path.resolve(baseUri.fsPath, toBe);
     ctx.expect(x).to.be.eq(expected, `scriptRes=${x}, expected=${expected}`);
   };
-  const pngTest = tit("test.png");
 
   await workspaceCtx.suite("getDesiredNewFilePath", async (suite) => {
     const editor = await prepareMain("main.typ");
@@ -69,43 +64,45 @@ export async function getTests(ctx: Context) {
       }
     });
 
-    const paste = async (transfer: vscode.DataTransfer) => {
-      const source = new vscode.CancellationTokenSource();
-      try {
-        return await new PasteResourceProvider().provideDocumentPasteEdits(
-          editor.document,
-          [new vscode.Range(0, 0, 0, 0)],
-          transfer,
-          { triggerKind: vscode.DocumentPasteTriggerKind.Automatic, only: undefined },
-          source.token,
-        );
-      } finally {
-        source.dispose();
-      }
+    const paste = (item: vscode.DataTransferItem) => {
+      const transfer = new vscode.DataTransfer();
+      transfer.set("image/svg+xml", item);
+      return new PasteResourceProvider().provideDocumentPasteEdits(
+        editor.document,
+        [new vscode.Range(0, 0, 0, 0)],
+        transfer,
+        { triggerKind: vscode.DocumentPasteTriggerKind.Automatic, only: undefined },
+        CancellationToken.None,
+      );
     };
 
     suite.addTest("ignore SVG clipboard markup", async () => {
-      const transfer = new vscode.DataTransfer();
-      transfer.set("image/svg+xml", new vscode.DataTransferItem("<svg/>"));
-      ctx.expect(await paste(transfer)).to.equal(undefined);
+      assert.equal(await paste(new vscode.DataTransferItem("<svg/>")), undefined);
     });
-    suite.addTest("paste local SVG file", async () => {
-      const uri = vscode.Uri.joinPath(baseUri, "assets", "Logo.SVG");
+
+    suite.addTest("copy an external SVG into assets and insert its reference", async () => {
       const file: vscode.DataTransferFile = {
         name: "Logo.SVG",
-        uri,
-        data: async () => new Uint8Array(),
+        uri: vscode.Uri.joinPath(baseUri, "..", "Logo.SVG"),
+        data: async () => Buffer.from("<svg/>"),
       };
       const item = new vscode.DataTransferItem(undefined);
       item.asFile = () => file;
-      const transfer = new vscode.DataTransfer();
-      transfer.set("image/svg+xml", item);
 
-      const edits = await paste(transfer);
-      ctx.expect(edits).to.have.lengthOf(1);
-      // The reference is inserted by `additionalEdit`; `insertText` stays empty.
-      const text = edits![0].additionalEdit?.get(editor.document.uri)[0]?.newText;
-      ctx.expect(text).to.include('image("assets/Logo.SVG")');
+      // Only VS Code can materialize a live clipboard file; check the edit we hand it.
+      const create = mock.method(vscode.WorkspaceEdit.prototype, "createFile");
+      try {
+        const edit = (await paste(item))?.[0].additionalEdit;
+        assert.ok(edit);
+        assert.equal(edit.get(editor.document.uri)[0].newText, '#image("assets/Logo.SVG")');
+        const copies = create.mock.calls.filter((call) => call.this === edit);
+        assert.equal(copies.length, 1);
+        const [copy] = copies;
+        assert.equal(copy.arguments[0].fsPath, path.join(baseUri.fsPath, "assets", file.name));
+        assert.equal(copy.arguments[1]?.contents, file);
+      } finally {
+        create.mock.restore();
+      }
     });
   });
   await workspaceCtx.suite("getDesiredNewFilePathInSubFile", async (suite) => {
