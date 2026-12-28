@@ -20,7 +20,7 @@ use crate::{
     adt::revision::{RevisionLock, RevisionManager, RevisionManagerLike, RevisionSlot},
     analysis::SharedContext,
     syntax::{Expr, ExprInfo},
-    ty::Ty,
+    ty::{Ty, TypeInfo},
 };
 
 /// A shared semantic tokens object.
@@ -32,6 +32,7 @@ pub(crate) fn get_semantic_tokens(ctx: &Arc<SharedContext>, source: &Source) -> 
     let mut tokenizer = Tokenizer::new(
         source.clone(),
         ctx.expr_stage(source),
+        ctx.type_check(source),
         ctx.analysis.allow_multiline_token,
         ctx.analysis.position_encoding,
     );
@@ -313,6 +314,7 @@ pub(crate) struct Tokenizer {
     source: Source,
     line_index: crate::lsp_typst_boundary::LineIndex,
     ei: ExprInfo,
+    ti: Arc<TypeInfo>,
     encoding: PositionEncoding,
 
     allow_multiline_token: bool,
@@ -324,6 +326,7 @@ impl Tokenizer {
     pub fn new(
         source: Source,
         ei: ExprInfo,
+        ti: Arc<TypeInfo>,
         allow_multiline_token: bool,
         encoding: PositionEncoding,
     ) -> Self {
@@ -334,6 +337,7 @@ impl Tokenizer {
             line_index: crate::lsp_typst_boundary::LineIndex::new(source.clone()),
             source,
             ei,
+            ti,
             allow_multiline_token,
             encoding,
 
@@ -347,7 +351,7 @@ impl Tokenizer {
         let mut modifiers = modifiers | modifiers_from_node(root);
 
         let range = root.range();
-        let mut token = token_from_node(&self.ei, root, &mut modifiers)
+        let mut token = token_from_node(&self.ei, &self.ti, root, &mut modifiers)
             .or_else(|| is_leaf.then_some(TokenType::Text))
             .map(|token_type| Token::new(token_type, modifiers, range.clone()));
 
@@ -560,6 +564,7 @@ fn modifiers_from_node(node: &LinkedNode) -> ModifierSet {
 /// no children, `Text` is taken as the default.
 fn token_from_node(
     ei: &ExprInfo,
+    ti: &TypeInfo,
     node: &LinkedNode,
     modifier: &mut ModifierSet,
 ) -> Option<TokenType> {
@@ -572,8 +577,8 @@ fn token_from_node(
         Underscore if node.parent_kind() == Some(Emph) => Some(TokenType::Punctuation),
         Underscore if node.parent_kind() == Some(MathAttach) => Some(TokenType::Operator),
 
-        MathIdent | Ident => Some(token_from_ident(ei, node, modifier)),
-        Hash => token_from_hashtag(ei, node, modifier),
+        MathIdent | Ident => Some(token_from_ident(ei, ti, node, modifier)),
+        Hash => token_from_hashtag(ei, ti, node, modifier),
 
         LeftBrace | RightBrace | LeftBracket | RightBracket | LeftParen | RightParen | Comma
         | Semicolon | Colon => Some(TokenType::Punctuation),
@@ -602,7 +607,12 @@ fn token_from_node(
 }
 
 // TODO: differentiate also using tokens in scope, not just context
-fn token_from_ident(ei: &ExprInfo, ident: &LinkedNode, modifier: &mut ModifierSet) -> TokenType {
+fn token_from_ident(
+    ei: &ExprInfo,
+    ti: &TypeInfo,
+    ident: &LinkedNode,
+    modifier: &mut ModifierSet,
+) -> TokenType {
     let resolved = ei.resolves.get(&ident.span());
     let context = if let Some(resolved) = resolved {
         match (&resolved.root, &resolved.term) {
@@ -635,6 +645,14 @@ fn token_from_ident(ei: &ExprInfo, ident: &LinkedNode, modifier: &mut ModifierSe
         && matches!(next_kind, Some(SyntaxKind::LeftBracket))
         && matches!(next_parent, Some(SyntaxKind::ContentBlock));
     if function_content {
+        return TokenType::Function;
+    }
+
+    // A variable can hold a function, e.g. `#let f = text.with(fill: red)`.
+    if let Some(Expr::Decl(decl)) = resolved.and_then(|r| r.root.as_ref())
+        && matches!(decl.as_ref(), crate::syntax::Decl::Var(..))
+        && ti.fn_idents.contains(&ident.span())
+    {
         return TokenType::Function;
     }
 
@@ -709,12 +727,13 @@ fn get_expr_following_hashtag<'a>(hashtag: &LinkedNode<'a>) -> Option<LinkedNode
 
 fn token_from_hashtag(
     ei: &ExprInfo,
+    ti: &TypeInfo,
     hashtag: &LinkedNode,
     modifier: &mut ModifierSet,
 ) -> Option<TokenType> {
     get_expr_following_hashtag(hashtag)
         .as_ref()
-        .and_then(|node| token_from_node(ei, node, modifier))
+        .and_then(|node| token_from_node(ei, ti, node, modifier))
 }
 
 #[cfg(test)]
@@ -741,6 +760,7 @@ mod tests {
                     let mut tok = Tokenizer::new(
                         source.clone(),
                         ei.clone(),
+                        ctx.shared().type_check(&source),
                         multiline,
                         PositionEncoding::Utf16,
                     );
