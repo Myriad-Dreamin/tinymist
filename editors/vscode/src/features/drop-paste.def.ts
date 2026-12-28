@@ -80,6 +80,7 @@ export const typstSupportedMimes = new Set([
   "image/gif",
   "image/jpeg",
   "image/png",
+  "image/svg+xml",
   "image/webp",
   // "video/mp4",
   // "video/ogg",

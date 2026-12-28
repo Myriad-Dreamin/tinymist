@@ -1,10 +1,12 @@
 // You can import and use all API from the 'vscode' module
 // as well as import your extension to test it
 
+import { mock } from "node:test";
 import * as vscode from "vscode";
 import * as path from "path";
 import { CancellationToken } from "vscode-languageclient";
 import { DropProvider, getDesiredNewFilePath } from "../../features/drop-paste";
+import { tinymist } from "../../lsp";
 import type { Context } from ".";
 
 export async function getTests(ctx: Context) {
@@ -45,21 +47,58 @@ export async function getTests(ctx: Context) {
     );
   });
   await workspaceCtx.suite("drop and paste", async (suite) => {
-    const editor = await prepareMain("main.typ");
-    suite.addTest("drop a mixed-case PDF as an image without renaming it", async () => {
-      const { document } = editor;
+    const { document } = await prepareMain("main.typ");
+    const drop = async (mime: string, item: vscode.DataTransferItem) => {
       const data = new vscode.DataTransfer();
-      const pdf = vscode.Uri.joinPath(baseUri, "Figure.PdF");
-      data.set("text/uri-list", new vscode.DataTransferItem(pdf.toString()));
+      data.set(mime, item);
       const edits = await new DropProvider().provideDocumentDropEdits(
         document,
         document.positionAt(document.getText().length),
         data,
         CancellationToken.None,
       );
+      return edits?.[0];
+    };
+
+    suite.addTest("drop a mixed-case PDF as an image without renaming it", async () => {
+      const pdf = vscode.Uri.joinPath(baseUri, "Figure.PdF");
+      const edit = await drop("text/uri-list", new vscode.DataTransferItem(pdf.toString()));
       ctx
-        .expect(edits?.[0].additionalEdit?.get(document.uri)[0].newText)
+        .expect(edit?.additionalEdit?.get(document.uri)[0].newText)
         .to.equal('#image("Figure.PdF")');
+    });
+
+    suite.addTest("ignore SVG markup without a file", async () => {
+      const markup = new vscode.DataTransferItem("<svg/>");
+      ctx.expect(await drop("image/svg+xml", markup)).to.equal(undefined);
+    });
+
+    suite.addTest("copy an external SVG into assets and insert its reference", async () => {
+      const file = {
+        name: "Logo.SVG",
+        uri: vscode.Uri.joinPath(baseUri, "..", "Logo.SVG"),
+        data: async () => Buffer.from("<svg/>"),
+      };
+      const item = new vscode.DataTransferItem(undefined);
+      item.asFile = () => file;
+
+      // Route the test bundle's client through the active extension.
+      const run = (cmd: string, args: unknown[]) => vscode.commands.executeCommand(cmd, ...args);
+      const command = mock.method(tinymist, "executeCommand", run);
+      const create = mock.method(vscode.WorkspaceEdit.prototype, "createFile");
+      try {
+        const edit = (await drop("image/svg+xml", item))?.additionalEdit;
+        ctx.expect(edit?.get(document.uri)[0].newText).to.equal('#image("assets/Logo.SVG")');
+
+        const copies = create.mock.calls.filter((call) => call.this === edit);
+        ctx.expect(copies).to.have.length(1);
+        const [uri, options] = copies[0].arguments;
+        ctx.expect(uri.fsPath).to.equal(path.join(baseUri.fsPath, "assets", file.name));
+        ctx.expect(options?.contents).to.equal(file);
+      } finally {
+        create.mock.restore();
+        command.mock.restore();
+      }
     });
   });
   await workspaceCtx.suite("getDesiredNewFilePathInSubFile", async (suite) => {
