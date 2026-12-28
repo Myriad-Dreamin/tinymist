@@ -1,0 +1,8 @@
+---
+source: crates/tinymist-query/src/analysis.rs
+expression: CallSnapshot(result.as_deref())
+input_file: crates/tinymist-query/src/fixtures/call_info/method_static.typ
+---
+(1, 2) -> CallParamInfo { kind: Positional, is_content_block: false, param_name: "self" }
+0 -> CallParamInfo { kind: Positional, is_content_block: false, param_name: "init" }
+(a, b) => a + b -> CallParamInfo { kind: Positional, is_content_block: false, param_name: "folder" }
