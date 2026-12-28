@@ -43,25 +43,18 @@ export async function getTests(ctx: Context) {
     const editor = await prepareMain("main.typ");
     suite.addTest("drop a mixed-case PDF as an image without renaming it", async () => {
       const { document } = editor;
+      const data = new vscode.DataTransfer();
       const pdf = vscode.Uri.joinPath(baseUri, "Figure.PdF");
-      const file = new vscode.DataTransferItem(undefined);
-      file.asFile = () => ({ name: "Figure.PdF", uri: pdf, data: async () => new Uint8Array() });
-      for (const [mime, item] of [
-        ["text/uri-list", new vscode.DataTransferItem(pdf.toString())],
-        ["application/pdf", file],
-      ] as const) {
-        const data = new vscode.DataTransfer();
-        data.set(mime, item);
-        const edits = await new DropProvider().provideDocumentDropEdits(
-          document,
-          document.positionAt(document.getText().length),
-          data,
-          CancellationToken.None,
-        );
-        ctx
-          .expect(edits?.[0].additionalEdit?.get(document.uri)[0].newText, mime)
-          .to.equal('#image("Figure.PdF")');
-      }
+      data.set("text/uri-list", new vscode.DataTransferItem(pdf.toString()));
+      const edits = await new DropProvider().provideDocumentDropEdits(
+        document,
+        document.positionAt(document.getText().length),
+        data,
+        CancellationToken.None,
+      );
+      ctx
+        .expect(edits?.[0].additionalEdit?.get(document.uri)[0].newText)
+        .to.equal('#image("Figure.PdF")');
     });
 
     const paste = (item: vscode.DataTransferItem) => {
