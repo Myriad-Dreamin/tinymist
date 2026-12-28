@@ -90,6 +90,10 @@ export async function wsMain({ url, previewMode, isContentPreview }: WsArgs) {
             svgDoc.setOutineData(message.outline);
             break;
           }
+          case "resetZoom": {
+            svgDoc.resetScale();
+            break;
+          }
         }
       }),
     );
