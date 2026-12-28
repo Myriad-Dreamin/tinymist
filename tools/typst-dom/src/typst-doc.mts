@@ -206,7 +206,7 @@ export class TypstDocumentContext<O = any> {
   }
 
   private installRescaleHandler() {
-    // Ctrl+scroll and Ctrl+=/- rescaling
+    // Ctrl+scroll and Ctrl+=/-/0 rescaling
     // will disable auto resizing
     // fixed factors, same as pdf.js
     const factors = [
@@ -214,13 +214,19 @@ export class TypstDocumentContext<O = any> {
       3.3, 3.7, 4.1, 4.6, 5.1, 5.7, 6.3, 7, 7.7, 8.5, 9.4, 10,
     ];
     const doRescale = (
-      scrollDirection: number,
+      scrollDirection: number | "reset",
       pageX: number | undefined,
       pageY: number | undefined,
     ) => {
       const prevScaleRatio = this.currentScaleRatio;
       // Get wheel scroll direction and calculate new scale
-      if (scrollDirection === -1) {
+      if (scrollDirection === "reset") {
+        // reset to the default (fit) scale
+        if (Math.abs(this.currentScaleRatio - 1) < 1e-5) {
+          return;
+        }
+        this.currentScaleRatio = 1;
+      } else if (scrollDirection === -1) {
         // enlarge
         if (this.currentScaleRatio >= factors.at(-1)!) {
           // already large than max factor
@@ -281,7 +287,7 @@ export class TypstDocumentContext<O = any> {
       this.addViewportChange();
     };
 
-    // Ctrl+= or Ctrl+- rescaling
+    // Ctrl+=, Ctrl+- or Ctrl+0 rescaling
     const isMac = navigator.platform.toUpperCase().indexOf("MAC") !== -1;
     const keydownEventHandler = (event: KeyboardEvent) => {
       if ((!isMac && event.ctrlKey) || (isMac && event.metaKey)) {
@@ -292,6 +298,10 @@ export class TypstDocumentContext<O = any> {
         } else if (event.key === "-") {
           event.preventDefault();
           doRescale(+1, undefined, undefined);
+          return false;
+        } else if (event.key === "0") {
+          event.preventDefault();
+          doRescale("reset", undefined, undefined);
           return false;
         }
       }
