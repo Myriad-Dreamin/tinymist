@@ -96,8 +96,6 @@ fn shell_build_script(shell: Shell) -> Result<String> {
         quote(&unix_slash(&path))
     };
 
-    let base_cmd: Vec<&str> = vec!["tinymist", "compile", "--save-lock"];
-
     for task in lock.task.iter() {
         let Some(input) = lock.get_document(&task.document) else {
             log::warn!(
@@ -107,16 +105,13 @@ fn shell_build_script(shell: Shell) -> Result<String> {
             );
             continue;
         };
-        // todo: preview/query commands
         let Some(export) = task.task.as_export() else {
             continue;
         };
 
         let mut cmd = CmdBuilder::new();
-        cmd.extend(base_cmd.iter().copied());
-        cmd.push("--name");
-        cmd.push(quote(&task.id.to_string()));
-
+        // Replay the task without saving a new document or replacing its trigger.
+        cmd.extend(["tinymist", "compile"]);
         cmd.push(path_of(&input.main, "main"));
 
         // The lock stores the output without its extension. Append it, so
@@ -177,44 +172,37 @@ fn shell_build_script(shell: Shell) -> Result<String> {
             }
         }
 
-        match &task.task {
-            ProjectTask::Preview(..) | ProjectTask::Query(..) => {}
-            ProjectTask::ExportPdf(task) => {
-                cmd.push("--format=pdf");
-
-                for s in &task.pdf_standards {
+        let format = match &task.task {
+            ProjectTask::ExportPdf(pdf) => {
+                for standard in &pdf.pdf_standards {
                     cmd.push("--pdf-standard");
-                    let s = serde_json::to_string(s).context("pdf standard")?;
-                    cmd.push(s);
+                    cmd.push(standard.to_string());
                 }
-
-                if task.no_pdf_tags {
+                if pdf.no_pdf_tags {
                     cmd.push("--no-pdf-tags");
                 }
+                OutputFormat::Pdf
             }
-            ProjectTask::ExportSvg(..) => {
-                cmd.push("--format=svg");
-            }
-            ProjectTask::ExportBundle(..) => {
-                cmd.push("--format=bundle");
-            }
-            ProjectTask::ExportPng(task) => {
-                cmd.push("--format=png");
+            ProjectTask::ExportPng(png) => {
                 cmd.push("--ppi");
-                cmd.push(task.ppi.to_f32().to_string());
+                cmd.push(png.ppi.to_f32().to_string());
+                OutputFormat::Png
             }
-            // `compile` has no `--format` for these.
-            ProjectTask::ExportSvgHtml(..)
+            ProjectTask::ExportSvg(..) => OutputFormat::Svg,
+            ProjectTask::ExportHtml(..) => OutputFormat::Html,
+            ProjectTask::ExportBundle(..) => OutputFormat::Bundle,
+            // These are not compile output formats.
+            ProjectTask::Preview(..)
+            | ProjectTask::Query(..)
+            | ProjectTask::ExportSvgHtml(..)
             | ProjectTask::ExportMd(..)
             | ProjectTask::ExportTeX(..)
             | ProjectTask::ExportText(..) => {
                 log::warn!("cannot generate a command for task {:?}", task.id);
                 continue;
             }
-            ProjectTask::ExportHtml(..) => {
-                cmd.push("--format=html");
-            }
-        }
+        };
+        cmd.push(format!("--format={format}"));
 
         output.push_str(&format!(
             "# From {} to {} ({ext})\n",

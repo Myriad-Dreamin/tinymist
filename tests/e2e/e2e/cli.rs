@@ -700,69 +700,56 @@ fn test_compile_save_lock() {
     .expect("test should succeed");
 }
 
-/// The script from `generate-script` reruns the tasks in `tinymist.lock`.
+/// Replaying a non-default export must reproduce the artifact, not rewrite the plan.
 #[cfg(unix)]
 #[test]
 fn test_generate_script() {
-    // A dot in the file stem must survive the round trip through the lock.
-    check_generate_script("out/doc.v2.pdf", &[]);
-}
-
-/// The script keeps a non-default `--ppi`.
-#[cfg(unix)]
-#[test]
-fn test_generate_script_ppi() {
-    check_generate_script("out/doc.png", &["--ppi", "72"]);
-}
-
-/// Compiles `main.typ` to `output` with `--save-lock` and `args`, then checks
-/// that the generated script recreates `output` and leaves the lock unchanged.
-#[cfg(unix)]
-fn check_generate_script(output: &str, args: &[&str]) {
-    use std::{path::Path, process::Command};
+    use std::{env, fs, process::Command};
 
     use crate::artifact::CLI;
 
     let root = GIT_ROOT.join("target/e2e/tinymist-cli");
-
     tinymist_std::fs::paths::temp_dir_in(root, |tmp| {
         let run = |cmd: &mut Command| {
-            let out = cmd.current_dir(tmp).output().expect("should spawn");
-            assert!(
-                out.status.success(),
-                "{cmd:?} failed:\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            cmd.current_dir(tmp)
+                .env_remove("TYPST_ROOT")
+                .env_remove("TYPST_FONT_PATHS");
+            assert!(cmd.status().expect("should spawn").success(), "{cmd:?}");
         };
-        let read = |path: &Path| std::fs::read_to_string(path).expect("should read");
 
+        let output = "out/doc.v2.png";
+        fs::write(
+            tmp.join("main.typ"),
+            "#set page(width: 1in, height: 1in, margin: 0pt)\nHi",
+        )?;
+        run(cli().args([
+            "compile",
+            "--save-lock",
+            "--when=onSave",
+            "--ppi=72",
+            "main.typ",
+            output,
+        ]));
         let lock = tmp.join("tinymist.lock");
-
-        std::fs::write(tmp.join("main.typ"), "Hello\n").expect("should write input");
-        run(cli()
-            .args(["compile", "--save-lock", "main.typ", output])
-            .args(args));
-        let output = tmp.join(output);
-        assert!(output.exists(), "output file should exist: {output:?}");
-        let lock_before = read(&lock);
+        let before = fs::read_to_string(&lock)?;
+        let image = tmp.join(output);
+        let png = fs::read(&image)?;
+        fs::remove_file(&image)?;
 
         run(cli().args(["generate-script", "bash"]));
-        std::fs::remove_file(&output).expect("should remove output");
+        let path = env::var_os("PATH").unwrap_or_default();
+        let dirs =
+            std::iter::once(CLI.parent().unwrap().to_path_buf()).chain(env::split_paths(&path));
+        run(Command::new("bash")
+            .arg("build.sh")
+            .env("PATH", env::join_paths(dirs).unwrap()));
 
-        // The script calls `tinymist` from `PATH`.
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let dirs = std::iter::once(CLI.parent().expect("cli has a parent").to_path_buf())
-            .chain(std::env::split_paths(&path));
-        let path = std::env::join_paths(dirs).expect("should join PATH");
-        run(Command::new("bash").arg("build.sh").env("PATH", path));
-
-        assert!(output.exists(), "build.sh should recreate {output:?}");
+        assert!(fs::read(image)? == png, "script changed the rendered PNG");
         assert_eq!(
-            read(&lock),
-            lock_before,
-            "build.sh should not change the lock"
+            fs::read_to_string(lock)?,
+            before,
+            "script changed tinymist.lock"
         );
-
         Ok(())
     })
     .expect("test should succeed");
