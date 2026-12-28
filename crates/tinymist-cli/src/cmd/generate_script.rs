@@ -96,7 +96,7 @@ fn shell_build_script(shell: Shell) -> Result<String> {
         quote(&unix_slash(&path))
     };
 
-    let base_cmd: Vec<&str> = vec!["tinymist", "compile", "--save-lock"];
+    let base_cmd: Vec<&str> = vec!["tinymist", "compile"];
 
     for task in lock.task.iter() {
         let Some(input) = lock.get_document(&task.document) else {
@@ -114,9 +114,6 @@ fn shell_build_script(shell: Shell) -> Result<String> {
 
         let mut cmd = CmdBuilder::new();
         cmd.extend(base_cmd.iter().copied());
-        cmd.push("--name");
-        cmd.push(quote(&task.id.to_string()));
-
         cmd.push(path_of(&input.main, "main"));
 
         // The lock stores the output without its extension. Append it, so
