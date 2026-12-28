@@ -486,7 +486,7 @@ impl<M: PathAccessModel + Sized> RevisingVfs<'_, M> {
             }
 
             // Always changes view if snap is none.
-            self.view_changed = snap.is_none();
+            self.view_changed |= snap.is_none();
             for fid in fids.clone() {
                 self.invalidate_file_id(fid, snap);
             }
@@ -514,7 +514,7 @@ impl<M: PathAccessModel + Sized> RevisingVfs<'_, M> {
             e.source = Arc::default();
             changed = true;
         });
-        self.view_changed = changed;
+        self.view_changed |= changed;
     }
 
     /// Reset the shadowing files in [`OverlayAccessModel`].
@@ -791,5 +791,38 @@ mod tests {
             .expect("recent source survives eviction");
         assert_eq!(recent.text(), "#let value = 8");
         assert!(source_cache.cache_entries.get(&dep_id).is_none());
+    }
+
+    #[test]
+    fn unchanged_insert_keeps_earlier_invalidation_in_changeset() {
+        use crate::FileChangeSet;
+        use crate::mock::MockWorkspace;
+
+        let workspace = MockWorkspace::default_builder()
+            .file("main.typ", "#let value = 0")
+            .file("dep.typ", "#let dep = 0")
+            .build();
+        let mut vfs = workspace.vfs();
+        let main_id = workspace.file_id("main.typ").unwrap();
+        let dep_id = workspace.file_id("dep.typ").unwrap();
+
+        assert_eq!(vfs.source(main_id).unwrap().text(), "#let value = 0");
+        assert_eq!(vfs.source(dep_id).unwrap().text(), "#let dep = 0");
+
+        let mut inserts = workspace
+            .update_source("dep.typ", "#let dep = 1")
+            .into_changeset()
+            .inserts;
+        inserts.extend(
+            workspace
+                .write_source("main.typ", "#let value = 0")
+                .into_changeset()
+                .inserts,
+        );
+        vfs.revise()
+            .notify_fs_changes(FileChangeSet::new_inserts(inserts));
+
+        assert_eq!(vfs.source(dep_id).unwrap().text(), "#let dep = 1");
+        assert_eq!(vfs.source(main_id).unwrap().text(), "#let value = 0");
     }
 }

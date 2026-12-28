@@ -1,9 +1,10 @@
 ---
 source: crates/tinymist-query/src/analysis.rs
+assertion_line: 381
 expression: result
 input_file: crates/tinymist-query/src/fixtures/type_check/op_contains_str.typ
 ---
-"f" = (@x) => Type(none)
+"f" = (@x) => None
 "x" = Any
 =====
 5..6 -> @f

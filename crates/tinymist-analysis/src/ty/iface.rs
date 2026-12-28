@@ -285,6 +285,11 @@ impl IfaceCheckDriver<'_> {
                 self.checker
                     .check(Iface::Type { val: &ty, at }, &mut self.ctx, pol);
             }
+            Ty::Unary(un) if un.op == crate::syntax::UnaryOp::Context && self.value_as_iface() => {
+                let ty = Type::of::<typst::foundations::Content>();
+                self.checker
+                    .check(Iface::Type { val: &ty, at }, &mut self.ctx, pol);
+            }
             Ty::Builtin(BuiltinTy::Type(ty)) if self.value_as_iface() => {
                 // todo: distinguish between element and function
                 self.checker

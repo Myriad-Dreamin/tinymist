@@ -5,7 +5,6 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, OnceLock};
 use std::{ops::DerefMut, pin::Pin};
 
-use reflexo::ImmutPath;
 use reflexo_typst::{
     Bytes, CompilationTask, CompileSnapshot, ExportComputation, ShadowApi, WorldComputeGraph,
 };
@@ -39,8 +38,8 @@ use rayon::Scope;
 use super::SyncTaskFactory;
 use crate::lsp::query::QueryFuture;
 use crate::project::{
-    update_lock, ApplyProjectTask, CompiledArtifact, DevEvent, DevExportEvent, EntryReader,
-    ExportHtmlTask, ExportPdfTask, ExportTask as ProjectExportTask, ExportTeXTask, ExportTextTask,
+    update_lock, CompiledArtifact, DevEvent, DevExportEvent, EntryReader, ExportHtmlTask,
+    ExportPdfTask, ExportTask as ProjectExportTask, ExportTeXTask, ExportTextTask,
     LspCompiledArtifact, LspComputeGraph, ProjectClient, ProjectTask, TaskWhen,
     PROJECT_ROUTE_USER_ACTION_PRIORITY,
 };
@@ -171,7 +170,7 @@ impl ServerState {
 
         let res = if write {
             // Export to file and return path
-            ExportTask::do_export(task, artifact, None)
+            ExportTask::do_export(task, artifact)
                 .await
                 .map_err(internal_error)?
         } else {
@@ -308,7 +307,7 @@ impl ExportTask {
             let task = config.task.clone();
             let artifact = artifact.clone();
             Box::pin(async move {
-                log_err(Self::do_export(task, artifact, None).await);
+                log_err(Self::do_export(task, artifact).await);
                 if let Some(f) = export_hook {
                     f()
                 }
@@ -373,8 +372,10 @@ impl ExportTask {
         if write_to.is_relative() {
             bail!("ExportTask({task:?}): output path is relative: {write_to:?}");
         }
-        if write_to.is_dir() && !matches!(task, ProjectTask::ExportBundle { .. }) {
-            bail!("ExportTask({task:?}): output path is a directory: {write_to:?}");
+
+        // Bundle tasks legitimately output to a directory.
+        if matches!(task, ProjectTask::ExportBundle { .. }) {
+            return Ok(Some(write_to));
         }
 
         // Apply page template if any
@@ -389,11 +390,18 @@ impl ExportTask {
             }) => write_to.with_file_name(page_number_template),
             _ => write_to,
         };
-        if matches!(task, ProjectTask::ExportBundle { .. }) {
-            return Ok(Some(write_to));
-        }
-        if !write_to.add_extension(task.extension()) {
-            write_to = write_to.with_file_name(format!("main.{}", task.extension()));
+        let write_to = if !write_to.add_extension(task.extension()) {
+            write_to.with_file_name(format!("main.{}", task.extension()))
+        } else {
+            write_to
+        };
+
+        // The resolved output must be a file, not an existing directory. This
+        // check runs after the extension is applied so that a sibling directory
+        // sharing the source file's base name (e.g. `test/` next to `test.typ`)
+        // does not wrongly block writing `test.pdf`/`test.png`.
+        if write_to.is_dir() {
+            bail!("ExportTask({task:?}): output path is a directory: {write_to:?}");
         }
 
         Ok(Some(write_to))
@@ -461,7 +469,6 @@ impl ExportTask {
     pub async fn do_export(
         task: ProjectTask,
         artifact: LspCompiledArtifact,
-        lock_dir: Option<ImmutPath>,
     ) -> Result<Option<OnExportResponse>> {
         let CompiledArtifact { graph, .. } = &artifact;
 
@@ -473,7 +480,7 @@ impl ExportTask {
         let export_id = EXPORT_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
         log::debug!(
-            "ExportTask({export_id},lock={lock_dir:?}): exporting {entry:?} to {write_to:?}",
+            "ExportTask({export_id}): exporting {entry:?} to {write_to:?}",
             entry = graph.snap.world.entry_state()
         );
         if let Some(e) = write_to.parent() {
@@ -481,24 +488,6 @@ impl ExportTask {
                 std::fs::create_dir_all(e).context("failed to create directory")?;
             }
         }
-
-        let _: Option<()> = lock_dir.and_then(|lock_dir| {
-            let mut updater = crate::project::update_lock(lock_dir.clone());
-            let root = graph.world().entry_state().root()?;
-
-            let doc_id = updater.compiled(graph.world(), (&root, &lock_dir))?;
-
-            updater.task(ApplyProjectTask {
-                id: doc_id.clone(),
-                document: doc_id.clone(),
-                task: task.clone(),
-            });
-            updater.update_materials(doc_id.clone(), graph.world().depended_fs_paths());
-            updater.route(doc_id, PROJECT_ROUTE_USER_ACTION_PRIORITY);
-            updater.commit();
-
-            Some(())
-        });
 
         // Generate the data using common logic
         let artifact = Self::do_export_bytes(task.clone(), artifact, export_id).await?;
@@ -1214,5 +1203,21 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn test_prepare_output_path_sibling_directory_is_not_blocked() {
+        // Regression: a sibling directory sharing the source file's base name
+        // (e.g. `test/` next to `test.typ`) must not be treated as the output
+        // path, which is `test.pdf` once the extension is applied.
+        let workspace = TestWorkspace::new(&[("test.typ", "")]);
+        fs::create_dir_all(workspace.root.join("test"))
+            .expect("failed to create sibling directory");
+
+        let graph = workspace.graph("test.typ");
+        assert_eq!(
+            ExportTask::prepare_output_path(&pdf_task(None), &graph).unwrap(),
+            Some(workspace.root.join("test.pdf"))
+        );
     }
 }
