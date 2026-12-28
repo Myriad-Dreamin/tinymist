@@ -1460,6 +1460,9 @@ pub struct TypeInfo {
     pub local_binds: snapshot_map::SnapshotMap<DeclExpr, Ty>,
     /// The typing on syntax structures.
     pub mapping: FxHashMap<Span, FxHashSet<Ty>>,
+    /// The identifiers that hold a function where they occur. A variable can be
+    /// reassigned, so its final type doesn't tell this.
+    pub fn_idents: FxHashSet<Span>,
     /// The cache to canonicalize types.
     pub(super) cano_cache: Mutex<TypeCanoStore>,
 }
@@ -1484,6 +1487,43 @@ impl TyCtx for TypeInfo {
 }
 
 impl TypeInfo {
+    /// Records whether an identifier holds a function, according to the bounds
+    /// known so far.
+    pub fn witness_fn_ident(&mut self, site: Span, ty: &Ty) {
+        if site.is_detached() {
+            return;
+        }
+        if self.is_function(ty, 16) {
+            self.fn_idents.insert(site);
+        } else {
+            self.fn_idents.remove(&site);
+        }
+    }
+
+    /// Checks whether all the lower bounds of a type are functions. `depth`
+    /// limits the variables followed, as they can be recursive.
+    fn is_function(&self, ty: &Ty, depth: usize) -> bool {
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        match ty {
+            Ty::Func(..) | Ty::With(..) => true,
+            Ty::Value(v) => matches!(v.val, Value::Func(..)),
+            Ty::Builtin(BuiltinTy::Element(..)) => true,
+            Ty::Var(var) => self.vars.get(&var.def).is_some_and(|var| {
+                let lbs = var.bounds.bounds().read().lbs.clone();
+                !lbs.is_empty() && lbs.iter().all(|ty| self.is_function(ty, depth))
+            }),
+            Ty::Let(bounds) => {
+                !bounds.lbs.is_empty() && bounds.lbs.iter().all(|ty| self.is_function(ty, depth))
+            }
+            Ty::Union(types) => {
+                !types.is_empty() && types.iter().all(|ty| self.is_function(ty, depth))
+            }
+            _ => false,
+        }
+    }
+
     /// Gets the type of a syntax structure.
     pub fn type_of_span(&self, site: Span) -> Option<Ty> {
         self.mapping

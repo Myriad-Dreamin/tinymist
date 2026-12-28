@@ -20,7 +20,7 @@ use crate::{
     adt::revision::{RevisionLock, RevisionManager, RevisionManagerLike, RevisionSlot},
     analysis::SharedContext,
     syntax::{Expr, ExprInfo},
-    ty::Ty,
+    ty::{Ty, TypeInfo},
 };
 
 /// A shared semantic tokens object.
@@ -30,9 +30,9 @@ pub type SemanticTokens = Arc<Vec<SemanticToken>>;
 #[typst_macros::time(span = source.root().span())]
 pub(crate) fn get_semantic_tokens(ctx: &Arc<SharedContext>, source: &Source) -> SemanticTokens {
     let mut tokenizer = Tokenizer::new(
-        ctx.clone(),
         source.clone(),
         ctx.expr_stage(source),
+        ctx.type_check(source),
         ctx.analysis.allow_multiline_token,
         ctx.analysis.position_encoding,
     );
@@ -308,13 +308,13 @@ impl std::ops::BitOr for ModifierSet {
 }
 
 pub(crate) struct Tokenizer {
-    ctx: Arc<SharedContext>,
     curr_pos: LspPosition,
     pos_offset: usize,
     output: Vec<SemanticToken>,
     source: Source,
     line_index: crate::lsp_typst_boundary::LineIndex,
     ei: ExprInfo,
+    ti: Arc<TypeInfo>,
     encoding: PositionEncoding,
 
     allow_multiline_token: bool,
@@ -324,20 +324,20 @@ pub(crate) struct Tokenizer {
 
 impl Tokenizer {
     pub fn new(
-        ctx: Arc<SharedContext>,
         source: Source,
         ei: ExprInfo,
+        ti: Arc<TypeInfo>,
         allow_multiline_token: bool,
         encoding: PositionEncoding,
     ) -> Self {
         Self {
-            ctx,
             curr_pos: LspPosition::new(0, 0),
             pos_offset: 0,
             output: Vec::new(),
             line_index: crate::lsp_typst_boundary::LineIndex::new(source.clone()),
             source,
             ei,
+            ti,
             allow_multiline_token,
             encoding,
 
@@ -351,7 +351,7 @@ impl Tokenizer {
         let mut modifiers = modifiers | modifiers_from_node(root);
 
         let range = root.range();
-        let mut token = token_from_node(&self.ctx, &self.ei, root, &mut modifiers)
+        let mut token = token_from_node(&self.ei, &self.ti, root, &mut modifiers)
             .or_else(|| is_leaf.then_some(TokenType::Text))
             .map(|token_type| Token::new(token_type, modifiers, range.clone()));
 
@@ -563,8 +563,8 @@ fn modifiers_from_node(node: &LinkedNode) -> ModifierSet {
 /// continues and attempts to tokenize each of `node`'s children. If there are
 /// no children, `Text` is taken as the default.
 fn token_from_node(
-    ctx: &Arc<SharedContext>,
     ei: &ExprInfo,
+    ti: &TypeInfo,
     node: &LinkedNode,
     modifier: &mut ModifierSet,
 ) -> Option<TokenType> {
@@ -577,8 +577,8 @@ fn token_from_node(
         Underscore if node.parent_kind() == Some(Emph) => Some(TokenType::Punctuation),
         Underscore if node.parent_kind() == Some(MathAttach) => Some(TokenType::Operator),
 
-        MathIdent | Ident => Some(token_from_ident(ctx, ei, node, modifier)),
-        Hash => token_from_hashtag(ctx, ei, node, modifier),
+        MathIdent | Ident => Some(token_from_ident(ei, ti, node, modifier)),
+        Hash => token_from_hashtag(ei, ti, node, modifier),
 
         LeftBrace | RightBrace | LeftBracket | RightBracket | LeftParen | RightParen | Comma
         | Semicolon | Colon => Some(TokenType::Punctuation),
@@ -608,8 +608,8 @@ fn token_from_node(
 
 // TODO: differentiate also using tokens in scope, not just context
 fn token_from_ident(
-    ctx: &Arc<SharedContext>,
     ei: &ExprInfo,
+    ti: &TypeInfo,
     ident: &LinkedNode,
     modifier: &mut ModifierSet,
 ) -> TokenType {
@@ -651,23 +651,12 @@ fn token_from_ident(
     // A variable can hold a function, e.g. `#let f = text.with(fill: red)`.
     if let Some(Expr::Decl(decl)) = resolved.and_then(|r| r.root.as_ref())
         && matches!(decl.as_ref(), crate::syntax::Decl::Var(..))
-        && ctx
-            .simplified_type_of_span(decl.span())
-            .is_some_and(|ty| is_function_type(&ty))
+        && ti.fn_idents.contains(&ident.span())
     {
         return TokenType::Function;
     }
 
     TokenType::Interpolated
-}
-
-fn is_function_type(ty: &Ty) -> bool {
-    use typst::foundations::Value;
-    match ty {
-        Ty::Func(..) | Ty::With(..) => true,
-        Ty::Value(v) => matches!(v.val, Value::Func(..)),
-        _ => false,
-    }
 }
 
 fn token_from_term(t: &Ty, modifier: &mut ModifierSet) -> TokenType {
@@ -737,14 +726,14 @@ fn get_expr_following_hashtag<'a>(hashtag: &LinkedNode<'a>) -> Option<LinkedNode
 }
 
 fn token_from_hashtag(
-    ctx: &Arc<SharedContext>,
     ei: &ExprInfo,
+    ti: &TypeInfo,
     hashtag: &LinkedNode,
     modifier: &mut ModifierSet,
 ) -> Option<TokenType> {
     get_expr_following_hashtag(hashtag)
         .as_ref()
-        .and_then(|node| token_from_node(ctx, ei, node, modifier))
+        .and_then(|node| token_from_node(ei, ti, node, modifier))
 }
 
 #[cfg(test)]
@@ -769,9 +758,9 @@ mod tests {
                 let ei = ctx.shared().expr_stage(&source);
                 for (multiline, expected_lens) in [(true, vec![16u32]), (false, vec![4, 5, 5, 2])] {
                     let mut tok = Tokenizer::new(
-                        ctx.shared().clone(),
                         source.clone(),
                         ei.clone(),
+                        ctx.shared().type_check(&source),
                         multiline,
                         PositionEncoding::Utf16,
                     );

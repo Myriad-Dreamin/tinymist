@@ -843,6 +843,13 @@ impl TypeChecker<'_> {
         let pat = self.check_pattern(None, &let_expr.pattern, docstring);
         self.constrain(&value, &pat);
 
+        let mut binders = vec![];
+        Self::collect_type_vars(&pat, &mut FxHashSet::default(), &mut binders);
+        for binder in binders {
+            let site = binder.def.span();
+            self.info.witness_fn_ident(site, &Ty::Var(binder));
+        }
+
         Ty::Builtin(BuiltinTy::None)
     }
 
@@ -948,6 +955,7 @@ impl TypeChecker<'_> {
         let of = of.or_else(|| r.term.clone());
         if let Some((s, of)) = s.zip(of.as_ref()) {
             self.info.witness_at_most(s, of.clone());
+            self.info.witness_fn_ident(s, of);
         }
 
         of.unwrap_or(Ty::Any)
