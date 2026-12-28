@@ -33,7 +33,7 @@ Alternative considered:
 
 A text run (`FrameItem::Text`) is one shaped segment of one line of output, but its glyphs may come from several source lines when a paragraph is wrapped differently in the source. The generator walks the glyphs, resolves each to (tag, line), and starts a new hbox whenever that pair changes. The hbox origin is the baseline start, its width the sum of advances, its height the font's ascent and its depth the font's descent at the text size.
 
-A glyph's span names a syntax node, and its offset counts bytes into that node's text. Only `Text` and `MathText` nodes render their own source, so only for them is node start plus offset a source position, clamped to the node's end; any other node, such as the call of `lorem(50)` or a string expression, generated its text, and all its glyphs map to the node's start. This is the rule of `jump_from_click` in `typst-ide`. Adding the offset to other nodes would map generated text to the lines after its expression, or to no line once the offset passes the end of the file. Content that a function returns keeps the spans of the function's body, so its text maps there, not to the call. When a file first contributes a glyph, the generator indexes every node of its syntax tree by span in one traversal. `Source::find` would search from the root for each distinct span instead, which is quadratic in a file with many of them: with eight inline equations per paragraph it took 11 s for 2400 paragraphs.
+A glyph's span names a syntax node, and the glyph maps to the line where that node starts. For literal text this is exact, since no text node goes beyond one line. Any other node, such as the call of `lorem(50)` or a string expression, generated its text, and there is no better location for it. The glyph's byte offset is not used: it counts into the generated text, so adding it would map such glyphs to the lines after the expression. Content that a function returns keeps the spans of the function's body, so its text maps there, not to the call. When a file first contributes a glyph, the generator indexes every node of its syntax tree by span in one traversal. `Source::find` would search from the root for each distinct span instead, which is quadratic in a file with many of them: with eight inline equations per paragraph it took 11 s for 2400 paragraphs.
 
 Alternative considered:
 - One hbox per glyph. Rejected: ten times the records for no gain in line precision.
@@ -45,10 +45,10 @@ Groups carry translations for most layout and full affine transforms for rotated
 
 ### 4. Skip text inside outline entries
 
-Entries of `outline()` render the heading's text with the heading's span, so forward search for a heading line would list the table of contents first and the viewer would show it instead of the heading. The generator tracks `Tag::Start`/`Tag::End` of `OutlineEntry` elements in the frame and emits no records between them. Text with a detached span has no source and gets no record. The text of a reference such as `@a` is of this kind; a click on it finds a neighbouring record, or nothing on a page without one.
+Entries of `outline()` render the heading's text with the heading's span, so forward search for a heading line would list the table of contents first and the viewer would show it instead of the heading. The generator tracks `Tag::Start`/`Tag::End` of `OutlineEntry` elements in the frame and emits no record for text between them that comes from the entry's heading, which is text whose node lies in the source of the heading element or of content in it, such as a title passed as a variable. Other text can stand between the tags: when an outline breaks across pages, the end tag of the entry at the break is on the next page, after the footnotes, the cells beside the outline and the next header. Groups that a clip hides entirely are still walked for their tags, since a missed end tag would leave the entry open. Text with a detached span has no source and gets no record. The text of a reference such as `@a` is of this kind; a click on it finds a neighbouring record, or nothing on a page without one.
 
 Alternative considered:
-- Keep all records and rely on the viewer choosing the best match. Rejected: `synctex_parser` returns matches in file order and Skim takes the first.
+- Keep all records and rely on the viewer choosing the best match. Rejected: `synctex_parser` returns matches on the first page before others, and Skim takes the first match.
 
 ### 5. Absolute paths in `Input:` records
 
@@ -75,6 +75,7 @@ Alternative considered:
 ## Risks / Trade-offs
 
 - [Outline detection depends on frame tags] -> Tags are placed for every `Locatable` element in paged export; if a future Typst version drops them, records degrade to the pre-change behavior, nothing breaks.
+- [Only `outline()` is recognized] -> A contents list built by hand with `query(heading)`, or a running header that repeats a heading, carries the heading's span too, so forward search for the heading's line can show it instead.
 - [Viewers assume one `Input:` per file and stable paths] -> Paths come from the world's resolver, the same source the language server uses for diagnostics.
 - [Rotated text gets a bounding box larger than its glyphs] -> A click next to rotated text may resolve to it; acceptable for line lookup.
 - [The span index covers whole files] -> A file that contributes one glyph is still indexed in full, in time linear in its size.

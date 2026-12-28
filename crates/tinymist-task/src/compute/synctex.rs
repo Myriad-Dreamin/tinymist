@@ -46,9 +46,9 @@
 //! span, such as the text of a reference, have no source and get no record. A
 //! run's box is cut to the bounding box of its clip, and a run clipped away
 //! entirely gets no record. A page without records has no page box either, so
-//! a click there finds nothing. Outline entries are skipped: their text carries
-//! the heading's span, and a viewer would otherwise jump to the table of
-//! contents instead of the heading.
+//! a click there finds nothing. The headings' text in an outline is skipped: it
+//! carries the heading's span, and a viewer would otherwise jump to the table
+//! of contents instead of the heading.
 //!
 //! The file is gzip-compressed like the `.synctex.gz` files of `pdflatex
 //! -synctex=1`. The text compresses by a factor of about 5, and viewers read
@@ -57,17 +57,17 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
 use tinymist_std::error::prelude::*;
 use tinymist_std::typst::TypstPagedDocument;
 use tinymist_world::{CompilerFeat, CompilerWorld};
 use typst::World;
-use typst::foundations::{Bytes, NativeElement};
+use typst::foundations::{Bytes, Content};
 use typst::introspection::{Location, Tag};
 use typst::layout::{Abs, Frame, FrameItem, Point, Rect, Transform};
 use typst::model::OutlineEntry;
-use typst::syntax::{FileId, LinkedNode, Source, Span, SyntaxKind};
+use typst::syntax::{FileId, LinkedNode, Span};
 use typst_layout::Page;
 
 /// Scaled points per PostScript point: 65536 sp per TeX point, 72.27 TeX
@@ -82,7 +82,7 @@ pub fn synctex_gz<F: CompilerFeat>(
     let mut writer = SyncTexGen {
         world,
         files: Vec::new(),
-        sources: HashMap::new(),
+        tags: HashMap::new(),
         nodes: HashMap::new(),
         content: String::new(),
         records: 0,
@@ -118,23 +118,25 @@ struct SyncTexGen<'a, F: CompilerFeat> {
     world: &'a CompilerWorld<F>,
     /// Absolute paths, indexed by tag - 1.
     files: Vec<String>,
-    /// Each file seen so far, with its tag; `None` if it has no source or path.
-    sources: HashMap<FileId, Option<(usize, Source)>>,
+    /// The tag of each file seen so far; `None` if it has no source or path.
+    tags: HashMap<FileId, Option<usize>>,
     /// The syntax node of every span in those files. Indexing a file once is
     /// linear in its size, while `Source::find` searches from the root for each
     /// span, which is quadratic for text with many spans, such as inline math.
     nodes: HashMap<Span, SpanNode>,
     content: String,
     records: usize,
-    /// Outline entries whose end tag has not been seen yet.
-    open_entries: Vec<Location>,
+    /// Outline entries whose end tag has not been seen yet, with the spans of
+    /// the heading that each one repeats.
+    open_entries: Vec<(Location, Vec<Span>)>,
 }
 
-/// The byte range of a span's node, and whether it is text whose glyph offsets
-/// index into that range.
+/// Where a span's node is: the tag of its file, its 1-based line, and its byte
+/// range.
 struct SpanNode {
+    tag: usize,
+    line: usize,
     range: Range<usize>,
-    is_text: bool,
 }
 
 /// A text run's source location and its box in page coordinates.
@@ -256,29 +258,27 @@ impl<F: CompilerFeat> SyncTexGen<'_, F> {
                         .pre_concat(group.transform);
 
                     // The clip curve is in the group's coordinates. A group
-                    // clipped away entirely has no visible text.
+                    // clipped away entirely gets an empty clip, which hides all
+                    // its text; its tags still count.
                     let clip = match &group.clip {
-                        Some(curve) => match intersect(bounds(curve.bbox(None), ts), clip) {
-                            Some(clip) => Some(clip),
-                            None => continue,
-                        },
+                        Some(curve) => Some(
+                            intersect(bounds(curve.bbox(None), ts), clip)
+                                .unwrap_or(Rect::new(Point::zero(), Point::zero())),
+                        ),
                         None => clip,
                     };
                     self.collect(&group.frame, ts, clip, runs);
                 }
                 FrameItem::Tag(Tag::Start(content, _)) => {
-                    if content.elem() == OutlineEntry::ELEM
+                    if let Some(entry) = content.to_packed::<OutlineEntry>()
                         && let Some(loc) = content.location()
                     {
-                        self.open_entries.push(loc);
+                        self.open_entries.push((loc, spans(&entry.element)));
                     }
                 }
                 FrameItem::Tag(Tag::End(loc, _, _)) => {
-                    if self.open_entries.last() == Some(loc) {
-                        self.open_entries.pop();
-                    }
+                    self.open_entries.retain(|(entry, _)| entry != loc);
                 }
-                FrameItem::Text(_) if !self.open_entries.is_empty() => {}
                 FrameItem::Text(text) => {
                     let metrics = text.font.metrics();
                     let ascent = metrics.ascender.at(text.size);
@@ -298,7 +298,7 @@ impl<F: CompilerFeat> SyncTexGen<'_, F> {
                         runs.extend(Run::new(loc, ts, clip, local, pos.y));
                     };
                     for glyph in &text.glyphs {
-                        let loc = self.locate(glyph.span.0, glyph.span.1 as usize);
+                        let loc = self.locate(glyph.span.0);
                         if current.map(|(loc, _)| loc) != loc {
                             finish(current, x, runs);
                             current = loc.map(|loc| (loc, x));
@@ -312,50 +312,70 @@ impl<F: CompilerFeat> SyncTexGen<'_, F> {
         }
     }
 
-    /// Resolves a glyph's span and offset to its file tag and 1-based line.
-    fn locate(&mut self, span: Span, offset: usize) -> Option<(usize, usize)> {
+    /// Resolves a glyph's span to its file tag and 1-based line, or to `None`
+    /// if the glyph has no source or belongs to an outline entry.
+    ///
+    /// The line is that of the start of the span's node. No text node goes beyond
+    /// one line, and other glyphs, such as those of `#lorem(50)` or of a string
+    /// expression, have no better location than the expression that generated
+    /// them.
+    fn locate(&mut self, span: Span) -> Option<(usize, usize)> {
         let id = span.id()?;
-        if !self.sources.contains_key(&id) {
-            let entry = self.register(id);
-            self.sources.insert(id, entry);
+        if !self.tags.contains_key(&id) {
+            let tag = self.register(id);
+            self.tags.insert(id, tag);
         }
-        let (tag, source) = self.sources.get(&id)?.as_ref()?;
         let node = self.nodes.get(&span)?;
 
-        // Only text renders its own source, so only there does the offset point
-        // into the node. Other glyphs, such as those of `#lorem(50)` or of a
-        // string expression, map to the expression that generated them. This follows
-        // `jump_from_click` in `typst-ide`.
-        let byte = if node.is_text {
-            (node.range.start + offset).min(node.range.end)
-        } else {
-            node.range.start
-        };
-        let line = source.lines().byte_to_line(byte)?;
-        Some((*tag, line + 1))
+        // An entry's end tag can come after text that is not part of the entry:
+        // if the outline breaks across pages, the tag is on the next page, after
+        // the footnotes and the header. Only text from the source of the entry's
+        // heading is skipped.
+        let in_entry = self
+            .open_entries
+            .iter()
+            .flat_map(|(_, spans)| spans)
+            .filter_map(|span| self.nodes.get(span))
+            .any(|part| part.tag == node.tag && part.range.contains(&node.range.start));
+
+        (!in_entry).then_some((node.tag, node.line))
     }
 
     /// Assigns the next tag to a file and indexes the spans of its syntax tree.
-    fn register(&mut self, id: FileId) -> Option<(usize, Source)> {
+    fn register(&mut self, id: FileId) -> Option<usize> {
         let source = self.world.source(id).ok()?;
         let path = self.world.path_for_id(id).ok()?;
         self.files
             .push(path.as_path().to_string_lossy().into_owned());
+        let tag = self.files.len();
 
         let mut stack = vec![LinkedNode::new(source.root())];
         while let Some(node) = stack.pop() {
-            self.nodes.insert(
-                node.span(),
-                SpanNode {
-                    range: node.range(),
-                    is_text: matches!(node.kind(), SyntaxKind::Text | SyntaxKind::MathText),
-                },
-            );
+            if let Some(line) = source.lines().byte_to_line(node.offset()) {
+                self.nodes.insert(
+                    node.span(),
+                    SpanNode {
+                        tag,
+                        line: line + 1,
+                        range: node.range(),
+                    },
+                );
+            }
             stack.extend(node.children());
         }
 
-        Some((self.files.len(), source))
+        Some(tag)
     }
+}
+
+/// The spans of `content` and of everything in it.
+fn spans(content: &Content) -> Vec<Span> {
+    let mut spans = Vec::new();
+    let _ = content.traverse(&mut |part: Content| -> ControlFlow<()> {
+        spans.push(part.span());
+        ControlFlow::Continue(())
+    });
+    spans
 }
 
 fn sp(len: Abs) -> i64 {

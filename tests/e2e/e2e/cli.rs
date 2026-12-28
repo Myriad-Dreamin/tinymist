@@ -962,6 +962,77 @@ fn test_compile_synctex_clipped_text() {
 }
 
 #[test]
+fn test_compile_synctex_long_outline() {
+    // The outline breaks across pages. Typst then lays out the footnote, the
+    // cell beside it and the page headers before the tag that ends the entry at
+    // the break. Only the entries themselves have no record.
+    const SOURCE: &str = "\
+#set page(width: 300pt, height: 120pt, margin: 20pt, header: [Header])
+Preface.#footnote[A note.]
+#let title = [Passed as variable]
+#grid(columns: 2, outline(title: none), [
+  Text beside the outline.
+])
+#pagebreak()
+= One
+= Two with `raw` and $x$
+#heading(title)
+= Four
+= Five
+= Six
+= Seven
+";
+    const HEADER: usize = 1;
+    const FOOTNOTE: usize = 2;
+    const TITLE: usize = 3;
+    const BESIDE: usize = 5;
+    const HEADINGS: [usize; 6] = [8, 9, 11, 12, 13, 14];
+
+    let pages = hboxes_by_page(&compile_synctex(&[("main.typ", SOURCE)]));
+    let pages_of = |line| {
+        let on_page = |page: &Vec<HBox>| page.iter().any(|hbox| hbox.line == line);
+        (1..=pages.len())
+            .filter(|number| on_page(&pages[number - 1]))
+            .collect::<Vec<_>>()
+    };
+
+    let last_outline_page = pages_of(HEADINGS[0])[0] - 1;
+    assert!(last_outline_page >= 2, "the outline breaks: {pages:?}");
+    assert_eq!(pages_of(HEADER), (1..=pages.len()).collect::<Vec<_>>());
+    let footnote = pages[0].iter().filter(|hbox| hbox.line == FOOTNOTE);
+    assert!(footnote.count() >= 2, "text and footnote: {pages:?}");
+    assert_eq!(pages_of(BESIDE), [1], "{pages:?}");
+    for line in HEADINGS.into_iter().chain([TITLE]) {
+        let [page] = pages_of(line)[..] else {
+            panic!("heading on line {line} is on one page: {pages:?}");
+        };
+        assert!(page > last_outline_page, "not in the outline: {pages:?}");
+    }
+}
+
+#[test]
+fn test_compile_synctex_clipped_outline() {
+    // The last entry of the outline ends in the second column, which is clipped
+    // away entirely. The text after the box must keep its records.
+    const SOURCE: &str = "\
+#set page(width: 300pt, height: 200pt, margin: 20pt)
+#box(width: 50%, clip: true, box(width: 200%, height: 60pt, columns(2, block(clip: true, outline()))))
+
+After the box.
+#pagebreak()
+= One
+= Two
+= Three
+= Four
+= Five
+";
+    let pages = hboxes_by_page(&compile_synctex(&[("main.typ", SOURCE)]));
+    let lines = |page: usize| pages[page].iter().map(|hbox| hbox.line).collect::<Vec<_>>();
+    assert_eq!(lines(0), [2, 4], "{pages:?}");
+    assert_eq!(lines(1), [6, 7, 8, 9, 10], "{pages:?}");
+}
+
+#[test]
 fn test_compile_synctex_bleed() {
     // The PDF page includes the bleed, and the page content starts after the
     // left and top bleed; the records must match.

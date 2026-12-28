@@ -88,12 +88,17 @@ The header SHALL list each source file that contributed text once, tagged consec
 - **AND** records for text from `kapitel/b.typ` carry that file's tag
 
 ### Requirement: Outline entries carry no records
-Text rendered by `outline()` entries SHALL produce no SyncTeX records, so a lookup for a heading's line finds the heading.
+The text of a heading rendered by `outline()` entries SHALL produce no SyncTeX records, so a lookup for a heading's line finds the heading. Text laid out next to an outline SHALL keep its records.
 
 #### Scenario: Forward search for a heading line
 - **GIVEN** a document with a table of contents on page 2 and a heading from line 16 of `kapitel/a.typ` on page 8
 - **WHEN** a viewer asks for line 16 of `kapitel/a.typ`
 - **THEN** the first result is on page 8
+
+#### Scenario: Outline over several pages
+- **GIVEN** an outline that breaks across pages, with footnotes, page headers and a grid cell beside it
+- **THEN** the footnotes, headers and the cell have records on every page they appear on
+- **AND** the headings have records only where they are typeset as headings
 
 ### Requirement: The task model carries the flag
 `ExportPdfTask` SHALL have a boolean `synctex` field, default false and omitted from serialization when false, so lock files can request the file, and `tinymist generate-script` SHALL emit `--synctex` for a task that has it.

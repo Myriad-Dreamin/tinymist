@@ -11,9 +11,9 @@
 - [x] 2.1 Add `crates/tinymist-task/src/compute/synctex.rs` with `synctex_gz(world, doc) -> Bytes`, behind the `pdf` feature, and `flate2` as a dependency of `tinymist-task`.
 - [x] 2.2 Walk page frames recursively, composing group transforms, and collect one run per (file, line) stretch of glyphs with baseline origin, width, ascent and descent.
 - [x] 2.3 Resolve spans to file tags and 1-based lines through the world; assign tags in order of first appearance and record absolute paths.
-- [x] 2.4 Skip text between the start and end tags of `OutlineEntry` elements.
+- [x] 2.4 Skip the heading's text between the start and end tags of `OutlineEntry` elements.
 - [x] 2.5 Write header, per-page blocks, postamble and record count in pdfTeX's layout, coordinates in scaled points from the top-left corner, gzip-compressed.
-- [x] 2.6 Map glyph offsets only within `Text` and `MathText` nodes, and other glyphs to their node's start; cache resolved spans.
+- [x] 2.6 Map every glyph to the line where the node of its span starts.
 - [x] 2.7 Write each run's box as the page-space bounding box of its transformed local box.
 - [x] 2.8 Write no vbox for a page without runs.
 - [x] 2.9 Index each file's spans in one traversal of its syntax tree.
@@ -36,6 +36,7 @@
 - [x] 4.8 Compare `--synctex` and plain compile times on a flat file of 1200, 2400 and 4800 paragraphs.
 - [x] 4.9 Add an e2e test for wholly, partly and nested clipped text, and compare compile times on files with eight inline equations per paragraph.
 - [x] 4.10 Add an e2e test for a page with a bleed.
+- [x] 4.11 Add e2e tests for an outline that breaks across pages and for one whose end is clipped away.
 
 ## 5. Documentation
 
