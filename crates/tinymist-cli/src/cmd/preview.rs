@@ -6,7 +6,10 @@ use tinymist::{
     PREVIEW_COMPAT_LOG_TARGET,
     project::ProjectPreviewState,
     tool::{
-        preview::{PreviewCliArgs, ProjectPreviewHandler, bind_streams, make_http_server},
+        preview::{
+            PreviewCliArgs, ProjectPreviewHandler, bind_streams, make_http_server,
+            make_preview_server,
+        },
         project::{ProjectOpts, StartProjectResult, start_project},
     },
 };
@@ -43,7 +46,8 @@ pub async fn preview_main(args: PreviewCliArgs) -> Result<()> {
         bail!("bundle export target is not supported by preview");
     }
     let verse = args.compile.resolve()?;
-    let previewer = PreviewBuilder::new(config);
+    let (controller, attached) = tokio::sync::watch::channel(false);
+    let previewer = PreviewBuilder::new(config).with_controller_status(attached);
 
     let (service, handle) = {
         let preview_state = ProjectPreviewState::default();
@@ -94,6 +98,7 @@ pub async fn preview_main(args: PreviewCliArgs) -> Result<()> {
 
         let control_websocket = control_sock_rx.recv().await.unwrap();
         let ws = control_websocket.await.unwrap();
+        let _ = controller.send(true);
 
         tokio::pin!(ws);
 
@@ -157,6 +162,7 @@ pub async fn preview_main(args: PreviewCliArgs) -> Result<()> {
             }
         }
 
+        let _ = controller.send(false);
         let _ = srv.shutdown_tx.send(());
         let _ = srv.join.await;
     });
@@ -183,12 +189,12 @@ pub async fn preview_main(args: PreviewCliArgs) -> Result<()> {
             "--static-file-host is deprecated, which will be removed in the future. Use --data-plane-host instead."
         );
         let html = frontend_html.clone();
-        Some(make_http_server(html, static_file_host, websocket_tx.clone()).await)
+        Some(make_preview_server(html, static_file_host, websocket_tx.clone()).await)
     } else {
         None
     };
 
-    let srv = make_http_server(frontend_html, args.data_plane_host, websocket_tx).await;
+    let srv = make_preview_server(frontend_html, args.data_plane_host, websocket_tx).await;
     log::info!(
         target: PREVIEW_COMPAT_LOG_TARGET,
         "Data plane server listening on: {}",

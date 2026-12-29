@@ -1,5 +1,5 @@
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use reflexo_typst::debug_loc::{DocumentPosition, LspPosition, SourceLocation, SourceSpanOffset};
 use reflexo_vec2svg::IncrSvgDocServer;
@@ -8,7 +8,7 @@ use tokio::sync::{broadcast, mpsc};
 
 use super::{editor::EditorActorRequest, webview::WebviewActorRequest};
 use crate::debug_loc::SpanInterner;
-use crate::outline::Outline;
+use crate::outline::{HeadingTarget, Outline};
 use crate::protocol;
 use crate::{CompileView, DocToSrcJumpInfo, ResolveSourceLocRequest};
 
@@ -33,12 +33,82 @@ impl RenderActorRequest {
     }
 }
 
+/// A preview update and its optional outline from the same compilation.
+pub(crate) struct RenderedFrame {
+    pub bytes: Vec<u8>,
+    pub outline: Option<OutlineUpdate>,
+}
+
+/// A snapshot for the viewer paired with its server-side source mapping.
+pub(crate) struct OutlineUpdate {
+    pub snapshot: protocol::OutlineSnapshot,
+    pub sources: OutlineSources,
+}
+
+/// Source targets indexed by bookmark row for one snapshot.
+pub(crate) struct OutlineSources {
+    pub revision: u64,
+    pub targets: Vec<HeadingTarget>,
+    pub view: Weak<dyn CompileView>,
+}
+
+#[derive(Default)]
+struct OutlineEncoder {
+    last: Option<Weak<dyn CompileView>>,
+    revision: u64,
+}
+
+impl OutlineEncoder {
+    fn update(
+        &mut self,
+        view: &Arc<dyn CompileView>,
+        document: &TypstDocument,
+        full: bool,
+    ) -> Option<OutlineUpdate> {
+        let view = Arc::downgrade(view);
+        if !full && self.last.as_ref().is_some_and(|last| last.ptr_eq(&view)) {
+            return None;
+        }
+        self.last = Some(view.clone());
+        self.revision += 1;
+        let (snapshot, targets) = crate::outline::snapshot(document, self.revision);
+        let sources = OutlineSources {
+            revision: self.revision,
+            targets,
+            view,
+        };
+        Some(OutlineUpdate { snapshot, sources })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn outlines_are_replaced_only_for_new_views_and_full_refreshes() {
+    use crate::outline::tests::compile_view;
+    let mut encoder = OutlineEncoder::default();
+    let first = compile_view("= First");
+    let doc = first.doc().unwrap();
+    let initial = encoder.update(&first, &doc, false).unwrap();
+    assert_eq!(initial.snapshot.items.len(), 1);
+    assert!(encoder.update(&first, &doc, false).is_none());
+    let refresh = encoder.update(&first, &doc, true).unwrap();
+    assert_ne!(refresh.sources.revision, initial.sources.revision);
+    let second = compile_view("No headings");
+    let empty = encoder
+        .update(&second, &second.doc().unwrap(), false)
+        .unwrap();
+    assert!(empty.snapshot.items.is_empty());
+    assert!(empty.sources.targets.is_empty());
+    assert!(!initial.sources.view.ptr_eq(&empty.sources.view));
+}
+
 pub struct RenderActor {
     mailbox: broadcast::Receiver<RenderActorRequest>,
     view: Arc<parking_lot::RwLock<Option<Arc<dyn CompileView>>>>,
     renderer: IncrSvgDocServer,
     editor_conn_sender: mpsc::UnboundedSender<EditorActorRequest>,
-    svg_sender: mpsc::UnboundedSender<Vec<u8>>,
+    svg_sender: mpsc::UnboundedSender<RenderedFrame>,
+    outline: Option<OutlineEncoder>,
     webview_sender: broadcast::Sender<WebviewActorRequest>,
 }
 
@@ -47,13 +117,15 @@ impl RenderActor {
         mailbox: broadcast::Receiver<RenderActorRequest>,
         view: Arc<parking_lot::RwLock<Option<Arc<dyn CompileView>>>>,
         editor_conn_sender: mpsc::UnboundedSender<EditorActorRequest>,
-        svg_sender: mpsc::UnboundedSender<Vec<u8>>,
+        svg_sender: mpsc::UnboundedSender<RenderedFrame>,
         webview_sender: broadcast::Sender<WebviewActorRequest>,
+        outline: bool,
     ) -> Self {
         Self {
             mailbox,
             view,
             renderer: Self::new_renderer(),
+            outline: outline.then(OutlineEncoder::default),
             editor_conn_sender,
             svg_sender,
             webview_sender,
@@ -119,13 +191,20 @@ impl RenderActor {
             // otherwise, we render the incremental changes for only once
             let has_full_render = has_full_render;
             log::debug!("RenderActor: has_full_render: {has_full_render}");
-            let Some(document) = self.view.read().as_ref().and_then(|view| view.doc()) else {
+            let Some(view) = self.view.read().clone() else {
+                continue;
+            };
+            let Some(document) = view.doc() else {
                 log::info!("RenderActor: document is not ready");
                 continue;
             };
 
-            let data = self.render(has_full_render, &document);
-            let Ok(_) = self.svg_sender.send(data) else {
+            let bytes = self.render(has_full_render, &document);
+            let outline = self
+                .outline
+                .as_mut()
+                .and_then(|encoder| encoder.update(&view, &document, has_full_render));
+            let Ok(_) = self.svg_sender.send(RenderedFrame { bytes, outline }) else {
                 log::info!("RenderActor: svg_sender is dropped");
                 break;
             };

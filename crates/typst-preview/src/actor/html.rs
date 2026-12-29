@@ -3,20 +3,20 @@ use std::sync::Arc;
 use tinymist_std::typst::TypstDocument;
 use tokio::sync::{broadcast, mpsc};
 
-use super::render::RenderActorRequest;
+use super::render::{RenderActorRequest, RenderedFrame};
 use crate::CompileView;
 
 pub struct HtmlRenderActor {
     mailbox: broadcast::Receiver<RenderActorRequest>,
     view: Arc<parking_lot::RwLock<Option<Arc<dyn CompileView>>>>,
-    frame_sender: mpsc::UnboundedSender<Vec<u8>>,
+    frame_sender: mpsc::UnboundedSender<RenderedFrame>,
 }
 
 impl HtmlRenderActor {
     pub fn new(
         mailbox: broadcast::Receiver<RenderActorRequest>,
         view: Arc<parking_lot::RwLock<Option<Arc<dyn CompileView>>>>,
-        frame_sender: mpsc::UnboundedSender<Vec<u8>>,
+        frame_sender: mpsc::UnboundedSender<RenderedFrame>,
     ) -> Self {
         Self {
             mailbox,
@@ -69,7 +69,10 @@ impl HtmlRenderActor {
 
             if self
                 .frame_sender
-                .send(prefixed_frame(b"html,", html.into_bytes()))
+                .send(RenderedFrame {
+                    bytes: prefixed_frame(b"html,", html.into_bytes()),
+                    outline: None,
+                })
                 .is_err()
             {
                 log::info!("HtmlRenderActor: frame_sender is dropped");

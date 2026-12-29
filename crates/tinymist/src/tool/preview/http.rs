@@ -9,6 +9,10 @@ use hyper_tungstenite::HyperWebsocket;
 use hyper_util::rt::TokioIo;
 use hyper_util::server::graceful::GracefulShutdown;
 use lsp_types::Url;
+use tinymist_preview::{
+    protocol::{OUTLINE_HEADER, OUTLINE_VERSION},
+    DataPlaneOptions,
+};
 use tinymist_std::error::IgnoreLogging;
 use tokio::sync::{mpsc, oneshot};
 
@@ -28,6 +32,52 @@ pub async fn make_http_server(
     static_file_addr: String,
     websocket_tx: mpsc::UnboundedSender<HyperWebsocket>,
 ) -> HttpServer {
+    serve(frontend_html, static_file_addr, move |socket| {
+        let _ = websocket_tx.send(socket.websocket);
+    })
+    .await
+}
+
+/// A data connection with the optional capabilities requested at upgrade.
+pub struct PreviewSocket {
+    pub(super) websocket: HyperWebsocket,
+    pub(super) options: DataPlaneOptions,
+}
+
+impl From<HyperWebsocket> for PreviewSocket {
+    fn from(websocket: HyperWebsocket) -> Self {
+        Self {
+            websocket,
+            options: DataPlaneOptions::default(),
+        }
+    }
+}
+
+/// Serve the preview frontend and accept data WebSockets with per-client options.
+pub async fn make_preview_server(
+    frontend_html: String,
+    static_file_addr: String,
+    websocket_tx: mpsc::UnboundedSender<PreviewSocket>,
+) -> HttpServer {
+    serve(frontend_html, static_file_addr, move |socket| {
+        let _ = websocket_tx.send(socket);
+    })
+    .await
+}
+
+fn data_plane_options(headers: &hyper::HeaderMap) -> DataPlaneOptions {
+    DataPlaneOptions {
+        outline: headers
+            .get(OUTLINE_HEADER)
+            .is_some_and(|h| h == OUTLINE_VERSION),
+    }
+}
+
+async fn serve(
+    frontend_html: String,
+    static_file_addr: String,
+    on_socket: impl Fn(PreviewSocket) + Clone + Send + Sync + 'static,
+) -> HttpServer {
     use http_body_util::Full;
     use hyper::body::{Bytes, Incoming};
     type Server = hyper_util::server::conn::auto::Builder<hyper_util::rt::TokioExecutor>;
@@ -41,11 +91,11 @@ pub async fn make_http_server(
     let frontend_html = hyper::body::Bytes::from(frontend_html);
     let make_service = move || {
         let frontend_html = frontend_html.clone();
-        let websocket_tx = websocket_tx.clone();
+        let on_socket = on_socket.clone();
         let static_file_addr = static_file_addr.clone();
         service_fn(move |mut req: hyper::Request<Incoming>| {
             let frontend_html = frontend_html.clone();
-            let websocket_tx = websocket_tx.clone();
+            let on_socket = on_socket.clone();
             let static_file_addr = static_file_addr.clone();
             async move {
                 // When a user visits a website in a browser, that website can try to connect to
@@ -74,16 +124,19 @@ pub async fn make_http_server(
                 // Check if the request is a websocket upgrade request.
                 if hyper_tungstenite::is_upgrade_request(&req) {
                     if origin_header.is_none() {
-                        log::error!("websocket connection is not set `Origin` header, which will be a hard error in the future.");
+                        log::error!(
+                            "websocket connection is not set `Origin` header, which will be a hard error in the future."
+                        );
                     }
 
+                    let options = data_plane_options(req.headers());
                     let Some((response, websocket)) = hyper_tungstenite::upgrade(&mut req, None)
                         .log_error("Error in websocket upgrade")
                     else {
                         anyhow::bail!("cannot upgrade as websocket connection");
                     };
 
-                    let _ = websocket_tx.send(websocket);
+                    on_socket(PreviewSocket { websocket, options });
 
                     // Return the response so the spawned future can continue.
                     Ok(response)
@@ -255,6 +308,16 @@ fn is_valid_origin_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outlines_are_opt_in_and_versioned() {
+        let mut headers = hyper::HeaderMap::new();
+        assert!(!data_plane_options(&headers).outline);
+        headers.insert(OUTLINE_HEADER, HeaderValue::from_static("2"));
+        assert!(!data_plane_options(&headers).outline);
+        headers.insert("x-tinymist-outline", HeaderValue::from_static("1"));
+        assert!(data_plane_options(&headers).outline);
+    }
 
     fn check_origin(origin: &'static str, static_file_addr: &str, port: u16) -> bool {
         is_valid_origin(&HeaderValue::from_static(origin), static_file_addr, port)

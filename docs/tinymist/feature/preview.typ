@@ -102,6 +102,31 @@ is equivalent to
 tinymist preview /abs-path/to/main.typ --partial-rendering
 ```
 
+== Outline in the experimental native viewer
+
+Run matching builds of the server and viewer in separate terminals.
+
+```bash
+tinymist preview --no-open --data-plane-host=127.0.0.1:23625 main.typ
+tinymist-viewer --data-plane-host=127.0.0.1:23625
+```
+
+The left pane lists compiled bookmarks and scrolls independently. With no
+bookmarks or an older server, the document starts at full width. Click the
+left edge chevron to see whether the outline is empty or unavailable.
+
+- Click a heading to jump in this window. With the keyboard, use `Tab` to
+  reach the list, `Up` and `Down` to browse, and `Enter` to jump.
+- Hold `Ctrl` (`Command` on macOS) while clicking or pressing `Enter` to also
+  reveal the source in a connected editor. For a heading without a unique
+  source, Tinymist tries the first text it can map to source before the next
+  heading or document end. With no match, only the preview moves.
+- Drag the divider to resize, or drag it to the left edge to hide the pane.
+  The chevron hides or restores the pane at its previous width. You can also
+  drag the edge out. With the divider focused, use `Left` and `Right` to resize
+  and `Enter` to hide or restore the outline.
+- An editor's scroll-to-preview command works with the outline open or hidden.
+
 == Editor Integration
 
 #pro-tip[

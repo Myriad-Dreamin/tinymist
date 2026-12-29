@@ -3,6 +3,7 @@
 use std::any::type_name;
 use std::marker::PhantomData;
 use std::ops::Range;
+use std::sync::Arc;
 
 use masonry::accesskit::{self, Node, Role};
 use masonry::core::keyboard::{Key, NamedKey};
@@ -16,6 +17,7 @@ use masonry::dpi::PhysicalPosition;
 use masonry::kurbo::{Affine, Axis, Point, Rect, Size, Stroke, Vec2};
 use masonry::layout::{LayoutSize, LenDef, LenReq, SizeDef};
 use masonry::theme;
+use reflexo::debug_loc::DocumentPosition;
 use tracing::{Span, trace_span};
 use vello::Scene;
 use vello::peniko::{Color, Fill};
@@ -32,6 +34,7 @@ const NORMAL_SCROLL_LINE_PX: f64 = 120.0;
 const ZOOM_WHEEL_LINE_PX: f64 = 20.0;
 const ZOOM_WHEEL_THRESHOLD: f64 = 20.0;
 const VIEWPORT_EPSILON: f64 = 1e-12;
+const JUMP_MARGIN: f64 = 20.0;
 const VIEWPORT_BACKGROUND_COLOR: Color = Color::from_rgb8(0x29, 0x29, 0x29);
 const SCROLLBAR_THUMB_COLOR: Color = Color::from_rgba8(0x80, 0x80, 0x80, 0x8f);
 const SCROLLBAR_THUMB_BORDER_COLOR: Color = Color::from_rgba8(0x80, 0x80, 0x80, 0x40);
@@ -50,9 +53,22 @@ where
     ZoomPortal {
         child,
         zoom_scale,
+        scroll_only: false,
+        pages: Arc::default(),
+        jump: vec![],
         on_zoom,
         phantom: PhantomData,
     }
+}
+
+/// Reuse the viewer's scrollbar for a non-zoomable control. The control
+/// supplies its own background and keyboard focus target.
+pub fn scroll_portal<State: ViewArgument, Child: WidgetView<State>>(
+    child: Child,
+) -> impl WidgetView<State> {
+    let mut portal = zoom_portal::<_, State, _, _>(child, 1., |_, _| {});
+    portal.scroll_only = true;
+    portal
 }
 
 /// The [`View`] created by [`zoom_portal`].
@@ -60,8 +76,20 @@ where
 pub struct ZoomPortal<Child, State, Action, F> {
     child: Child,
     zoom_scale: f64,
+    scroll_only: bool,
+    pages: Arc<PageLayout>,
+    jump: Vec<DocumentPosition>,
     on_zoom: F,
     phantom: PhantomData<fn(State) -> Action>,
+}
+
+impl<Child, State, Action, F> ZoomPortal<Child, State, Action, F> {
+    /// Supply page geometry and the candidate positions for a one-shot jump.
+    pub fn pages(mut self, pages: PageLayout, jump: Vec<DocumentPosition>) -> Self {
+        self.pages = Arc::new(pages);
+        self.jump = jump;
+        self
+    }
 }
 
 impl<Child, State, Action, F> ViewMarker for ZoomPortal<Child, State, Action, F> {}
@@ -85,7 +113,11 @@ where
             self.child.build(ctx, app_state)
         });
         let pod = ctx.with_action_widget(|ctx| {
-            ctx.create_pod(ZoomPortalWidget::new(child.new_widget, self.zoom_scale))
+            let mut widget = ZoomPortalWidget::new(child.new_widget, self.zoom_scale);
+            widget.scroll_only = self.scroll_only;
+            widget.pages = self.pages.clone();
+            widget.pending_jump = self.jump.clone();
+            ctx.create_pod(widget)
         });
 
         (pod, child_state)
@@ -109,6 +141,15 @@ where
             );
         });
         ZoomPortalWidget::set_zoom_scale(&mut element, self.zoom_scale);
+        if self.pages != prev.pages {
+            element.widget.save_reading_position();
+            element.widget.pages = self.pages.clone();
+            element.ctx.request_layout();
+        }
+        if !self.jump.is_empty() {
+            element.widget.pending_jump.clone_from(&self.jump);
+            element.ctx.request_layout();
+        }
     }
 
     fn teardown(
@@ -162,12 +203,17 @@ pub struct ZoomPortalAction {
 /// A scrolling container with viewer-local modified-wheel zoom.
 pub struct ZoomPortalWidget<W: Widget + ?Sized> {
     child: WidgetPod<W>,
+    scroll_only: bool,
     content_size: Size,
     viewport_pos: Point,
     child_origin: Point,
     zoom_scale: f64,
     wheel_delta: f64,
     pending_anchor: Option<ZoomAnchor>,
+    pages: Arc<PageLayout>,
+    pending_jump: Vec<DocumentPosition>,
+    reading_position: Option<PageAnchor>,
+    viewport_size: Size,
     scrollbar_drag: Option<ScrollbarDrag>,
 }
 
@@ -204,13 +250,28 @@ impl<W: Widget + ?Sized> ZoomPortalWidget<W> {
     pub fn new(child: NewWidget<W>, zoom_scale: f64) -> Self {
         Self {
             child: child.to_pod(),
+            scroll_only: false,
             content_size: Size::ZERO,
             viewport_pos: Point::ORIGIN,
             child_origin: Point::ORIGIN,
             zoom_scale: sanitize_scale(zoom_scale),
             wheel_delta: 0.0,
             pending_anchor: None,
+            pages: Arc::default(),
+            pending_jump: vec![],
+            reading_position: None,
+            viewport_size: Size::ZERO,
             scrollbar_drag: None,
+        }
+    }
+
+    // A resize may lay out twice, first with the old page width and then
+    // again after the resize observer updates the fit. Keep the same anchor
+    // through intermediate clamping, until the reader moves the viewport.
+    fn save_reading_position(&mut self) {
+        if self.reading_position.is_none() {
+            let pos = self.viewport_pos - self.child_origin.to_vec2();
+            self.reading_position = self.pages.anchor(pos);
         }
     }
 
@@ -237,6 +298,7 @@ impl<W: Widget + ?Sized> ZoomPortalWidget<W> {
     ) -> bool {
         let changed = self.set_viewport_pos_raw(portal_size, pos);
         if changed {
+            self.reading_position = None;
             ctx.request_compose();
             ctx.request_render();
         }
@@ -383,7 +445,7 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for ZoomPortalWidget<W> {
             PointerEvent::Scroll(PointerScrollEvent {
                 delta, ref state, ..
             }) => {
-                if is_zoom_modifier(state.modifiers) {
+                if !self.scroll_only && is_zoom_modifier(state.modifiers) {
                     let delta_y = scroll_delta_logical_px(
                         delta,
                         ZOOM_WHEEL_LINE_PX,
@@ -424,11 +486,11 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for ZoomPortalWidget<W> {
                     }
                 }
             }
-            PointerEvent::Up(..) | PointerEvent::Cancel(..) => {
-                if self.scrollbar_drag.take().is_some() {
-                    ctx.set_handled();
-                    ctx.request_render();
-                }
+            PointerEvent::Up(..) | PointerEvent::Cancel(..)
+                if self.scrollbar_drag.take().is_some() =>
+            {
+                ctx.set_handled();
+                ctx.request_render();
             }
             _ => {}
         }
@@ -475,6 +537,7 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for ZoomPortalWidget<W> {
             let portal_size = ctx.content_box_size();
 
             if self.pan_viewport_to_raw(portal_size, *target) {
+                self.reading_position = None;
                 ctx.request_compose();
                 ctx.request_render();
             }
@@ -500,22 +563,38 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for ZoomPortalWidget<W> {
     }
 
     fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        if self.viewport_size != size {
+            self.save_reading_position();
+            self.viewport_size = size;
+        }
         let auto_size = SizeDef::new(LenDef::MaxContent, LenDef::MaxContent);
         let content_size = ctx.compute_size(&mut self.child, auto_size, size.into());
         ctx.run_layout(&mut self.child, content_size);
         self.content_size = content_size;
         self.child_origin = centered_child_origin(size, content_size);
 
-        self.set_viewport_pos_raw(size, self.viewport_pos);
-
-        if let Some(anchor) = self.pending_anchor
+        let mut pos = self.viewport_pos;
+        let targets = std::mem::take(&mut self.pending_jump);
+        if !targets.is_empty()
+            && let Some(target) = self
+                .pages
+                .nearest(&targets, pos - self.child_origin.to_vec2())
+        {
+            pos = jump_viewport(target + self.child_origin.to_vec2(), pos, size);
+            self.pending_anchor = None;
+            self.reading_position = None;
+        } else if let Some(anchor) = self.pending_anchor
             && (self.zoom_scale - anchor.old_zoom_scale).abs() > VIEWPORT_EPSILON
         {
             self.pending_anchor = None;
-            let viewport_pos =
-                anchored_viewport_after_zoom(anchor, self.zoom_scale, self.child_origin);
-            self.set_viewport_pos_raw(size, viewport_pos);
+            self.reading_position = None;
+            pos = anchored_viewport_after_zoom(anchor, self.zoom_scale, self.child_origin);
+        } else if let Some(anchor) = self.reading_position
+            && let Some(point) = self.pages.restore(anchor)
+        {
+            pos = point + self.child_origin.to_vec2();
         }
+        self.set_viewport_pos_raw(size, pos);
         ctx.set_clip_path(size.to_rect());
         ctx.place_child(&mut self.child, self.child_origin);
     }
@@ -528,7 +607,9 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for ZoomPortalWidget<W> {
     }
 
     fn paint(&mut self, ctx: &mut PaintCtx<'_>, _props: &PropertiesRef<'_>, scene: &mut Scene) {
-        paint_viewport_background(scene, ctx.content_box_size());
+        if !self.scroll_only {
+            paint_viewport_background(scene, ctx.content_box_size());
+        }
     }
 
     fn post_paint(
@@ -607,8 +688,87 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for ZoomPortalWidget<W> {
     }
 
     fn accepts_focus(&self) -> bool {
-        true
+        !self.scroll_only
     }
+}
+
+/// Page positions in the same logical pixels used by the column's sized boxes.
+#[derive(Default, PartialEq)]
+pub struct PageLayout(Vec<PageGeometry>);
+
+#[derive(PartialEq)]
+struct PageGeometry {
+    top: f64,
+    scale: f64,
+    size: Size,
+}
+
+#[derive(Clone, Copy)]
+struct PageAnchor {
+    index: usize,
+    point: Point,
+    gap: f64,
+}
+
+impl PageLayout {
+    /// Lay out the next page and return its display size, including zoom.
+    pub fn push(&mut self, size: Size, scale: f64) -> Size {
+        let top = self.0.last().map_or(0., |prev| {
+            prev.top + prev.size.height + theme::DEFAULT_GAP.get()
+        });
+        let size = size * scale;
+        self.0.push(PageGeometry { top, scale, size });
+        size
+    }
+
+    fn position(&self, pos: DocumentPosition) -> Option<Point> {
+        let page = self.0.get(pos.page_no.checked_sub(1)?)?;
+        let x = f64::from(pos.x) * page.scale;
+        let y = f64::from(pos.y) * page.scale;
+        ((0.0..=page.size.width).contains(&x) && (0.0..=page.size.height).contains(&y))
+            .then_some(Point::new(x, page.top + y))
+    }
+
+    fn nearest(&self, targets: &[DocumentPosition], viewport: Point) -> Option<Point> {
+        let page = self.anchor(viewport)?.index + 1;
+        targets
+            .iter()
+            // The browser chooses the last occurrence on equally distant pages.
+            .rev()
+            .filter_map(|&pos| Some((page.abs_diff(pos.page_no), self.position(pos)?)))
+            .min_by_key(|&(distance, _)| distance)
+            .map(|(_, point)| point)
+    }
+
+    fn anchor(&self, pos: Point) -> Option<PageAnchor> {
+        let index = self.0.partition_point(|p| p.top <= pos.y).saturating_sub(1);
+        let page = self.0.get(index)?;
+        let offset = pos.y - page.top;
+        let y = offset.min(page.size.height);
+        Some(PageAnchor {
+            index,
+            point: Point::new(pos.x.max(0.) / page.scale, y / page.scale),
+            gap: offset - y,
+        })
+    }
+
+    fn restore(&self, anchor: PageAnchor) -> Option<Point> {
+        let page = self.0.get(anchor.index)?;
+        Some(Point::new(
+            anchor.point.x * page.scale,
+            page.top + anchor.point.y * page.scale + anchor.gap,
+        ))
+    }
+}
+
+fn jump_viewport(target: Point, viewport: Point, size: Size) -> Point {
+    let margin = JUMP_MARGIN.min(size.width / 2.);
+    let x = if target.x < viewport.x || target.x >= viewport.x + size.width {
+        target.x - margin
+    } else {
+        viewport.x
+    };
+    Point::new(x, target.y - JUMP_MARGIN.min(size.height / 2.))
 }
 
 fn compute_pan_position(viewport: Range<f64>, target: Range<f64>) -> f64 {
@@ -898,6 +1058,107 @@ mod tests {
         scrollbar_at_pos, viewport_background_rect, zoom_action_from_wheel_delta,
     };
     use crate::doc::ZoomAction;
+
+    #[test]
+    fn an_editor_jump_scrolls_the_full_width_portal_without_an_outline() {
+        use masonry::core::Widget;
+        use masonry::layout::Length;
+        use masonry::theme::default_property_set;
+        use masonry::widgets::SizedBox;
+        use masonry_testing::TestHarness;
+
+        let mut pages = super::PageLayout::default();
+        pages.push(Size::new(400., 560.), 2.);
+        pages.push(Size::new(400., 560.), 2.);
+        let column = SizedBox::empty().size(Length::px(800.), Length::px(2250.));
+        let mut portal = super::ZoomPortalWidget::new(column.with_auto_id(), 1.);
+        portal.pages = pages.into();
+        portal.pending_jump = crate::protocol::editor_jump_from_bytes(b"jump,2 42 68").unwrap();
+        let harness = TestHarness::create_with_size(
+            default_property_set(),
+            portal.with_auto_id(),
+            Size::new(800., 600.),
+        );
+        let portal = harness.root_widget();
+        let y = 1120. + masonry::theme::DEFAULT_GAP.get() + 136. - super::JUMP_MARGIN;
+        assert_eq!(portal.viewport_pos, Point::new(0., y));
+        assert!(portal.pending_jump.is_empty());
+    }
+
+    #[test]
+    fn editor_jumps_choose_the_nearest_valid_occurrence() {
+        use reflexo::debug_loc::DocumentPosition;
+        let mut pages = super::PageLayout::default();
+        for _ in 0..3 {
+            pages.push(Size::new(300., 420.), 1.);
+        }
+        let at = |page_no, x| DocumentPosition { page_no, x, y: 12. };
+        let targets = [at(1, 20.), at(2, -1.), at(3, 40.), at(3, 60.), at(9, 1.)];
+        let from = |page| pages.position(at(page, 0.)).unwrap();
+        assert_eq!(pages.nearest(&targets, from(1)), pages.position(targets[0]));
+        assert_eq!(pages.nearest(&targets, from(2)), pages.position(targets[3]));
+        assert_eq!(pages.nearest(&targets, from(3)), pages.position(targets[3]));
+        assert!(pages.nearest(&[at(0, 1.), at(3, 301.)], from(2)).is_none());
+    }
+
+    #[test]
+    fn page_targets_follow_each_pages_scale_and_fixed_gap() {
+        use reflexo::debug_loc::DocumentPosition;
+        let mut pages = super::PageLayout::default();
+        pages.push(Size::new(300., 420.), 2.);
+        let second = pages.push(Size::new(400., 320.), 1.5);
+        assert_eq!(second, Size::new(600., 480.));
+        let mut target = DocumentPosition {
+            page_no: 2,
+            x: 20.,
+            y: 42.,
+        };
+        let gap = masonry::theme::DEFAULT_GAP.get();
+        assert_eq!(
+            pages.position(target),
+            Some(Point::new(30., 840. + gap + 63.))
+        );
+        for page_no in [0, 3] {
+            target.page_no = page_no;
+            assert!(pages.position(target).is_none());
+        }
+        target.page_no = 1;
+        for x in [f32::NAN, -1., f32::INFINITY, 301.] {
+            target.x = x;
+            assert!(pages.position(target).is_none());
+        }
+    }
+
+    #[test]
+    fn resizing_preserves_points_in_pages_and_in_the_gaps() {
+        let layout = |width| {
+            let mut pages = super::PageLayout::default();
+            pages.push(Size::new(300., 420.), width / 300.);
+            pages.push(Size::new(400., 320.), width / 400.);
+            pages
+        };
+        let gap = masonry::theme::DEFAULT_GAP.get();
+        let wide = layout(600.);
+        let narrow = layout(400.);
+        let marker = wide.anchor(Point::new(90., 840. + gap + 60.)).unwrap();
+        assert_eq!(
+            narrow.restore(marker).unwrap(),
+            Point::new(60., 560. + gap + 40.)
+        );
+        let between = wide.anchor(Point::new(0., 844.)).unwrap();
+        assert_eq!(narrow.restore(between).unwrap(), Point::new(0., 564.));
+        assert_eq!(wide.restore(between).unwrap(), Point::new(0., 844.));
+    }
+
+    #[test]
+    fn jumping_pans_only_if_the_heading_is_outside_the_visible_width() {
+        let size = Size::new(300., 520.);
+        let current = Point::new(100., 900.);
+        let jump = |x| super::jump_viewport(Point::new(x, 372.), current, size);
+        assert_eq!(jump(110.), Point::new(100., 352.));
+        assert_eq!(jump(60.), Point::new(40., 352.));
+        assert_eq!(jump(480.), Point::new(460., 352.));
+    }
 
     #[test]
     fn zoom_scroll_delta_converts_lines_to_preview_pixels() {

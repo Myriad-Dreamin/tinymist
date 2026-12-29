@@ -1,16 +1,16 @@
 //! Document preview tool for Typst
 
 pub use compile::{PreviewCompileView, ProjectPreviewHandler};
-pub use http::{make_http_server, HttpServer};
+pub use http::{make_http_server, make_preview_server, HttpServer, PreviewSocket};
 
 mod compile;
 mod http;
 
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{collections::HashMap, net::SocketAddr, path::Path, sync::Arc};
 
 use clap::{Parser, ValueEnum};
 use futures::{SinkExt, TryStreamExt};
-use hyper_tungstenite::{tungstenite::Message, HyperWebsocket, HyperWebsocketStream};
+use hyper_tungstenite::tungstenite::Message;
 use lsp_types::notification::Notification;
 use lsp_types::Url;
 use reflexo_typst::error::prelude::*;
@@ -254,6 +254,22 @@ pub struct StartPreviewResponse {
     is_primary: bool,
 }
 
+impl StartPreviewResponse {
+    fn for_server(addr: SocketAddr, is_primary: bool, open_in_browser: bool) -> Self {
+        if open_in_browser {
+            #[cfg(feature = "open")]
+            open::that_detached(format!("http://127.0.0.1:{}", addr.port()))
+                .log_error("failed to open browser for preview");
+        }
+        Self {
+            static_server_port: Some(addr.port()),
+            static_server_addr: Some(addr.to_string()),
+            data_plane_port: Some(addr.port()),
+            is_primary,
+        }
+    }
+}
+
 impl ServerState {
     /// Starts a background preview instance.
     pub fn background_preview(&mut self) {
@@ -369,6 +385,31 @@ impl ServerState {
 
             self.preview
                 .start(cli_args, previewer, id, false, is_background)
+        } else if matches!(kind, PreviewKind::Browsing)
+            && self.pinning_by_browsing_preview
+            && !cli_args.not_as_primary
+            && cli_args.open_in_browser(false)
+            && self
+                .preview
+                .watchers
+                .get(&primary.id)
+                .is_some_and(|w| w.task_id() == task_id)
+        {
+            // Closing a browsing window leaves its preview task alive. Reopen
+            // the actual bound address, especially when the requested port was 0.
+            let (tx, rx) = oneshot::channel();
+            self.preview
+                .preview_tx
+                .send(PreviewRequest::BrowsingAddress(task_id, tx))
+                .map_err(|_| internal_error("failed to query preview address"))?;
+            just_future(async move {
+                let addr = rx
+                    .await
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| internal_error("browsing preview is unavailable"))?;
+                Ok(StartPreviewResponse::for_server(addr, true, true))
+            })
         } else {
             Err(internal_error("entry file must be provided"))
         }
@@ -447,7 +488,6 @@ impl PreviewState {
         });
 
         let task_id = args.task_id.clone();
-        #[cfg(feature = "open")]
         let open_in_browser = args.open_in_browser(false);
         log::info!("PreviewTask({task_id}): arguments: {args:#?}");
 
@@ -539,25 +579,14 @@ impl PreviewState {
                 &page_title,
             );
 
-            let srv = make_http_server(frontend_html, args.data_plane_host, websocket_tx).await;
+            let srv = make_preview_server(frontend_html, args.data_plane_host, websocket_tx).await;
             let addr = srv.addr;
             log::info!(
                 target: crate::PREVIEW_COMPAT_LOG_TARGET,
                 "PreviewTask({task_id}): preview server listening on: {addr}"
             );
 
-            let resp = StartPreviewResponse {
-                static_server_port: Some(addr.port()),
-                static_server_addr: Some(addr.to_string()),
-                data_plane_port: Some(addr.port()),
-                is_primary,
-            };
-
-            #[cfg(feature = "open")]
-            if open_in_browser {
-                open::that_detached(format!("http://127.0.0.1:{}", addr.port()))
-                    .log_error("failed to open browser for preview");
-            }
+            let resp = StartPreviewResponse::for_server(addr, is_primary, open_in_browser);
 
             let sent = preview_tx.send(PreviewRequest::Started(PreviewTab {
                 task_id,
@@ -684,36 +713,34 @@ fn send_show_document(client: &TypedLspClient<PreviewState>, s: &DocToSrcJumpInf
 /// Bind the hyper websocket streams to the previewer.
 pub fn bind_streams(
     previewer: &mut Previewer,
-    websocket_rx: mpsc::UnboundedReceiver<HyperWebsocket>,
+    websocket_rx: mpsc::UnboundedReceiver<impl Into<PreviewSocket> + Send + 'static>,
 ) {
-    previewer.start_data_plane(
-        websocket_rx,
-        |conn: Result<HyperWebsocketStream, hyper_tungstenite::tungstenite::Error>| {
-            let conn: hyper_tungstenite::WebSocketStream<
-                hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>,
-            > = conn.map_err(error_once_map_string!("cannot receive websocket"))?;
-
-            Ok(conn
-                .sink_map_err(|e| error_once!("cannot serve_with websocket", err: e.to_string()))
-                .map_err(|e| error_once!("cannot serve_with websocket", err: e.to_string()))
-                .with(|msg| {
-                    Box::pin(async move {
-                        Ok(match msg {
-                            WsMessage::Text(msg) => Message::text(msg),
-                            WsMessage::Binary(msg) => Message::Binary(msg),
-                            WsMessage::Ping(msg) => Message::Ping(msg),
-                            WsMessage::Pong(msg) => Message::Pong(msg),
-                        })
+    previewer.start_data_plane_with_options(websocket_rx, |socket| async move {
+        let PreviewSocket { websocket, options } = socket.into();
+        let conn = websocket
+            .await
+            .map_err(error_once_map_string!("cannot receive websocket"))?;
+        let stream = conn
+            .sink_map_err(|e| error_once!("cannot serve_with websocket", err: e.to_string()))
+            .map_err(|e| error_once!("cannot serve_with websocket", err: e.to_string()))
+            .with(|msg| {
+                Box::pin(async move {
+                    Ok(match msg {
+                        WsMessage::Text(msg) => Message::text(msg),
+                        WsMessage::Binary(msg) => Message::Binary(msg),
+                        WsMessage::Ping(msg) => Message::Ping(msg),
+                        WsMessage::Pong(msg) => Message::Pong(msg),
                     })
                 })
-                .map_ok(|msg| match msg {
-                    Message::Text(msg) => WsMessage::Text(msg.as_str().to_owned()),
-                    Message::Binary(msg) => WsMessage::Binary(msg),
-                    Message::Ping(msg) => WsMessage::Ping(msg),
-                    Message::Pong(msg) => WsMessage::Pong(msg),
-                    Message::Close(..) => WsMessage::Text("bad_client_msg: Close".to_owned()),
-                    Message::Frame(..) => WsMessage::Text("bad_client_msg: Frame".to_owned()),
-                }))
-        },
-    );
+            })
+            .map_ok(|msg| match msg {
+                Message::Text(msg) => WsMessage::Text(msg.as_str().to_owned()),
+                Message::Binary(msg) => WsMessage::Binary(msg),
+                Message::Ping(msg) => WsMessage::Ping(msg),
+                Message::Pong(msg) => WsMessage::Pong(msg),
+                Message::Close(..) => WsMessage::Text("bad_client_msg: Close".to_owned()),
+                Message::Frame(..) => WsMessage::Text("bad_client_msg: Frame".to_owned()),
+            });
+        Ok((stream, options))
+    });
 }
