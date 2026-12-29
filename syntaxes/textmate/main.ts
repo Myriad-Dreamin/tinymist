@@ -623,28 +623,35 @@ const markup: textmate.Pattern = {
       name: "punctuation.definition.list.numbered.typst",
       match: /^\s*([0-9]+\.|\+)\s+/,
     },
-    // The term list parsing is buggy
-    // {
-    //   match: /^\s*(\/)\s+([^:]*)(:)/,
-    //   captures: {
-    //     "1": {
-    //       name: "punctuation.definition.list.description.typst",
-    //     },
-    //     "2": {
-    //       patterns: [
-    //         {
-    //           include: "#markup",
-    //         },
-    //       ],
-    //     },
-    //     "3": {
-    //       name: "markup.list.term.typst",
-    //     },
-    //   },
-    // },
+    {
+      begin: /^\s*(\/)[^\S\n]+/,
+      end: /(:)|(?=\])|$/,
+      beginCaptures: {
+        "1": { name: "punctuation.definition.list.description.typst" },
+      },
+      contentName: "markup.list.term.typst",
+      endCaptures: {
+        "1": { name: "punctuation.separator.colon.typst" },
+      },
+      patterns: [{ include: "#termContent" }],
+    },
     { include: "#markupLabel" },
     { include: "#markupReference" },
     { include: "#markupBrace" },
+  ],
+};
+
+const termContent: textmate.Pattern = {
+  patterns: [
+    { include: "#termEnterCode" },
+    // A bracket in the term must not consume the separator or the next line.
+    {
+      begin: /\[/,
+      end: /\]|(?=:)|$/,
+      captures: { "0": { name: "markup.content.brace.typst" } },
+      patterns: [{ include: "#termContent" }],
+    },
+    { include: "#markup" },
   ],
 };
 
@@ -677,7 +684,7 @@ const markupHeading: textmate.Pattern = {
   patterns: [{ include: "#markup" }],
 };
 
-const enterExpression = (kind: string, seek: RegExp): textmate.Pattern => {
+const hashExpression = (kind: string, seek: RegExp, ...extraEnds: RegExp[]): textmate.Pattern => {
   return {
     // name: "markup.expr.enter.typst",
     begin: new RegExp("#" + seek.source),
@@ -697,6 +704,7 @@ const enterExpression = (kind: string, seek: RegExp): textmate.Pattern => {
       /(?=\.(?:[^0-9\p{XID_Start}_]|$))/u,
       /(?=[\s,\}\]\)\#\$\+\-\*\/\=]|$)/,
       /(;)/,
+      ...extraEnds,
     ).source,
     beginCaptures: {
       "0": { name: kind },
@@ -708,7 +716,7 @@ const enterExpression = (kind: string, seek: RegExp): textmate.Pattern => {
   };
 };
 
-const markupEnterCode: textmate.Pattern = {
+const markupEnterCode = (enterExpression = hashExpression): textmate.Pattern => ({
   patterns: [
     /// hash and follows a space
     {
@@ -744,7 +752,7 @@ const markupEnterCode: textmate.Pattern = {
     enterExpression("constant.numeric.hash.typst", /(?=\d|\.\d)/),
     enterExpression("keyword.control.hash.typst", new RegExp("")),
   ],
-};
+});
 
 const markupLink: textmate.Pattern = {
   name: "markup.underline.link.typst",
@@ -1447,7 +1455,10 @@ export const typst: textmate.Grammar = {
     markupReference,
     markupEscape,
     markupHeading,
-    markupEnterCode,
+    markupEnterCode: markupEnterCode(),
+    termContent,
+    // Leave the separator in / #sym.alpha: ... for the term rule.
+    termEnterCode: markupEnterCode((kind, seek) => hashExpression(kind, seek, /(?=:)/)),
     markupBold,
     markupLink,
     markupLinkParen,

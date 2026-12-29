@@ -1,29 +1,73 @@
 >/ a
-#^^^^ source.typst
+#^ source.typst punctuation.definition.list.description.typst
+# ^ source.typst
+#  ^ source.typst markup.list.term.typst
 >: b
 #^^^^ source.typst
 >
 >/ #text(red, "a"): b
-#^^ source.typst
-#  ^ source.typst entity.name.function.hash.typst
-#   ^^^^ source.typst meta.expr.call.typst entity.name.function.typst
-#       ^ source.typst meta.expr.call.typst meta.brace.round.typst
-#        ^^^ source.typst meta.expr.call.typst variable.other.constant.builtin.typst
-#           ^ source.typst meta.expr.call.typst punctuation.separator.comma.typst
-#            ^ source.typst meta.expr.call.typst
-#             ^ source.typst meta.expr.call.typst string.quoted.double.typst punctuation.definition.string.typst
-#              ^ source.typst meta.expr.call.typst string.quoted.double.typst
-#               ^ source.typst meta.expr.call.typst string.quoted.double.typst punctuation.definition.string.typst
-#                ^ source.typst meta.expr.call.typst meta.brace.round.typst
-#                 ^^^^ source.typst
+#^ source.typst punctuation.definition.list.description.typst
+# ^ source.typst
+#  ^ source.typst markup.list.term.typst entity.name.function.hash.typst
+#   ^^^^ source.typst markup.list.term.typst meta.expr.call.typst entity.name.function.typst
+#       ^ source.typst markup.list.term.typst meta.expr.call.typst meta.brace.round.typst
+#        ^^^ source.typst markup.list.term.typst meta.expr.call.typst variable.other.constant.builtin.typst
+#           ^ source.typst markup.list.term.typst meta.expr.call.typst punctuation.separator.comma.typst
+#            ^ source.typst markup.list.term.typst meta.expr.call.typst
+#             ^ source.typst markup.list.term.typst meta.expr.call.typst string.quoted.double.typst punctuation.definition.string.typst
+#              ^ source.typst markup.list.term.typst meta.expr.call.typst string.quoted.double.typst
+#               ^ source.typst markup.list.term.typst meta.expr.call.typst string.quoted.double.typst punctuation.definition.string.typst
+#                ^ source.typst markup.list.term.typst meta.expr.call.typst meta.brace.round.typst
+#                 ^ source.typst punctuation.separator.colon.typst
+#                  ^^^ source.typst
 >
 >/ a: b
-#^^^^^^^ source.typst
+#^ source.typst punctuation.definition.list.description.typst
+# ^ source.typst
+#  ^ source.typst markup.list.term.typst
+#   ^ source.typst punctuation.separator.colon.typst
+#    ^^^ source.typst
 >
 >/ term `:`: description
-#^^^^^^^ source.typst
-#       ^ source.typst markup.raw.inline.typst string.other.raw.typst punctuation.definition.raw.inline.typst
-#        ^ source.typst markup.raw.inline.typst string.other.raw.typst
-#         ^ source.typst markup.raw.inline.typst string.other.raw.typst punctuation.definition.raw.inline.typst
-#          ^^^^^^^^^^^^^^ source.typst
+#^ source.typst punctuation.definition.list.description.typst
+# ^ source.typst
+#  ^^^^^ source.typst markup.list.term.typst
+#       ^ source.typst markup.list.term.typst markup.raw.inline.typst string.other.raw.typst punctuation.definition.raw.inline.typst
+#        ^ source.typst markup.list.term.typst markup.raw.inline.typst string.other.raw.typst
+#         ^ source.typst markup.list.term.typst markup.raw.inline.typst string.other.raw.typst punctuation.definition.raw.inline.typst
+#          ^ source.typst punctuation.separator.colon.typst
+#           ^^^^^^^^^^^^^ source.typst
+>
+>  / a\:b: c
+#^^ source.typst
+#  ^ source.typst punctuation.definition.list.description.typst
+#   ^ source.typst
+#    ^ source.typst markup.list.term.typst
+#     ^^ source.typst markup.list.term.typst constant.character.escape.content.typst
+#       ^ source.typst markup.list.term.typst
+#        ^ source.typst punctuation.separator.colon.typst
+#         ^^^ source.typst
+>plain / text: after
+#^^^^^^^^^^^^^^^^^^^^ source.typst
+>
+>/ [unit] #sym.alpha: symbol
+#^ source.typst punctuation.definition.list.description.typst
+# ^ source.typst
+#  ^ source.typst markup.list.term.typst markup.content.brace.typst
+#   ^^^^ source.typst markup.list.term.typst
+#       ^ source.typst markup.list.term.typst markup.content.brace.typst
+#        ^ source.typst markup.list.term.typst
+#         ^ source.typst markup.list.term.typst variable.other.readwrite.hash.typst
+#          ^^^ source.typst markup.list.term.typst variable.other.readwrite.typst
+#             ^ source.typst markup.list.term.typst keyword.operator.accessor.typst
+#              ^^^^^ source.typst markup.list.term.typst variable.other.readwrite.typst
+#                   ^ source.typst punctuation.separator.colon.typst
+#                    ^^^^^^^^ source.typst
+>/ unfinished [
+#^ source.typst punctuation.definition.list.description.typst
+# ^ source.typst
+#  ^^^^^^^^^^^ source.typst markup.list.term.typst
+#             ^ source.typst markup.list.term.typst markup.content.brace.typst
+>next line
+#^^^^^^^^^^ source.typst
 >
