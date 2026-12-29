@@ -23,6 +23,9 @@ pub struct ProjectOpts {
     pub preview: ProjectPreviewState,
     /// The export target.
     pub export_target: ExportTarget,
+    /// Whether to leave printing the diagnostics to the interrupt handler.
+    /// Otherwise, they are printed concurrently with it.
+    pub quiet: bool,
 }
 
 /// Result of starting a project.
@@ -80,7 +83,7 @@ where
     let compile_handle = Arc::new(CompileHandlerImpl {
         #[cfg(feature = "preview")]
         preview: opts.preview,
-        is_standalone: true,
+        is_standalone: !opts.quiet,
         #[cfg(feature = "export")]
         export: crate::task::ExportTask::new(handle, Some(editor_tx.clone()), opts.config.export()),
         editor_tx,

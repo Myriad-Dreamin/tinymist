@@ -458,7 +458,7 @@ pub struct CompileHandlerImpl {
     #[cfg(feature = "preview")]
     pub(crate) preview: ProjectPreviewState,
     /// Whether the compile server is running in standalone CLI (not as a
-    /// language server).
+    /// language server) and prints the diagnostics.
     pub is_standalone: bool,
     /// The export task.
     #[cfg(feature = "export")]

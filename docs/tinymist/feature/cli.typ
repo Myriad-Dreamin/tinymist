@@ -62,6 +62,26 @@ tinymist compile --lockfile some/tinymist.lock path/to/main.typ
 
 The lock file feature is in development. It is to help the language server to understand the structure of your projects. See #github-link("/editors/vscode/Configuration.md#tinymistprojectresolution")[Configuration: tinymist.projectResolution].
 
+=== Watching a Document
+
+To compile and export again whenever a file the document depends on changes, add `--watch`:
+
+```bash
+tinymist compile --watch path/to/main.typ
+```
+
+The command runs until it is interrupted and keeps all other options, such as the output format. For each version it prints the diagnostics, followed by `compiled successfully` once the export is done, `compiled with errors` if there is nothing to export, or `export failed:` with the reason, for example if the output cannot be written. All of this goes to stderr. While the document has errors, the previous output stays in place.
+
+To run a command after each export, for example to tell a PDF viewer to reload, add `--on-export`:
+
+```bash
+tinymist compile --watch --on-export ./reload-viewer path/to/main.typ
+```
+
+The command runs through the system shell, once per written file, with the absolute path of the file as its last argument and in the environment variable `TINYMIST_OUTPUT`. The path is appended to the command text, so to use it elsewhere or to add shell syntax such as `&`, call a script. The next export and `compiled successfully` wait until the command returns, so a program that keeps running, such as a viewer, must be started in the background by that script. If the command fails, the error is printed and watching continues.
+
+Exports run one at a time. When a document changes faster than it can be exported, the intermediate versions are skipped and not reported.
+
 == Running Tests
 
 To run tests, you can use the `test` command, which is also compatible with `typst compile`:

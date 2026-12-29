@@ -228,6 +228,16 @@ fn test_help_compile_alias() {
               Specify the path to the lock file. If the path is set, the lockfile will be saved
               (--save-lock)
 
+          --watch
+              Watch the input files and export again on every change, like `typst watch`. Prints
+              `compiled successfully` after each export
+
+          --on-export <COMMAND>
+              Run a command after every successful export in watch mode, with the path of the written
+              file as its last argument and in the environment variable `TINYMIST_OUTPUT`. The command
+              runs through the system shell, and the next export waits for it; a failure is reported but
+              does not stop watching
+
       -h, --help
               Print help (see a summary with '-h')
 
@@ -366,6 +376,16 @@ fn test_help_compile() {
           --lockfile <LOCKFILE>
               Specify the path to the lock file. If the path is set, the lockfile will be saved
               (--save-lock)
+
+          --watch
+              Watch the input files and export again on every change, like `typst watch`. Prints
+              `compiled successfully` after each export
+
+          --on-export <COMMAND>
+              Run a command after every successful export in watch mode, with the path of the written
+              file as its last argument and in the environment variable `TINYMIST_OUTPUT`. The command
+              runs through the system shell, and the next export waits for it; a failure is reported but
+              does not stop watching
 
       -h, --help
               Print help (see a summary with '-h')
@@ -646,6 +666,377 @@ fn test_compile_alias() {
 
         let output = rel_out.join("test_alias.pdf");
         assert!(output.exists(), "output file should exist: {output:?}");
+
+        Ok(())
+    })
+    .expect("test should succeed");
+}
+
+/// A running `compile --watch`, killed when the test ends, on failure as well.
+struct WatchProcess {
+    child: std::process::Child,
+    stderr_lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl WatchProcess {
+    fn start(command: &mut std::process::Command) -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+
+        // The open stdin blocks a hook that reads it, unless the hook gets its own.
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("should start the watch process");
+        let stderr = child.stderr.take().expect("stderr should be piped");
+
+        // Status lines arrive on stderr; a thread forwards them so that the
+        // test can wait with a timeout.
+        let (tx, stderr_lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+
+        Self {
+            child,
+            stderr_lines,
+        }
+    }
+
+    /// Returns the lines up to the next status line, or `None` if none arrives
+    /// in time.
+    fn next_report(&self, timeout: std::time::Duration) -> Option<Vec<String>> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut lines = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let line = self.stderr_lines.recv_timeout(left).ok()?;
+            let is_status = line.starts_with("compiled ") || line.starts_with("export failed");
+            lines.push(line);
+            if is_status {
+                return Some(lines);
+            }
+        }
+    }
+
+    /// Returns the next status line, or `None` if none arrives in time.
+    fn next_status(&self, timeout: std::time::Duration) -> Option<String> {
+        self.next_report(timeout)?.pop()
+    }
+}
+
+impl Drop for WatchProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Writes an executable shell script.
+fn write_hook(path: &std::path::Path, script: &str) {
+    std::fs::write(path, script).expect("should write hook");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .expect("should make hook executable");
+    }
+}
+
+#[test]
+fn test_compile_watch() {
+    use std::time::Duration;
+
+    let cwd = GIT_ROOT.clone();
+    let root = cwd.join("target/e2e/tinymist-cli");
+
+    std::env::set_current_dir(&cwd).expect("should change current directory");
+    tinymist_std::fs::paths::temp_dir_in(root, |tmp| {
+        // A private copy of the book workspace, since the test edits a chapter.
+        let tmp = tmp.clean();
+        let fixture = cwd.join("tests/workspaces/book");
+        let book = tmp.join("workspace");
+        std::fs::create_dir_all(book.join("chapters")).expect("should create workspace");
+        for rel in ["main.typ", "chapters/chapter1.typ", "chapters/chapter2.typ"] {
+            std::fs::copy(fixture.join(rel), book.join(rel)).expect("should copy fixture");
+        }
+        let out = tmp.join("book.pdf");
+
+        // On Unix, a hook script records every export.
+        let exports_log = tmp.join("exports.log");
+        let hook = tmp.join("hook.sh");
+        let mut command = cli();
+        command
+            .arg("compile")
+            .arg("--watch")
+            .arg("--root")
+            .arg(&book)
+            .arg(book.join("main.typ"))
+            .arg(&out);
+        if cfg!(unix) {
+            let script = format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"{}\"\n",
+                exports_log.display()
+            );
+            write_hook(&hook, &script);
+            command.arg("--on-export").arg(&hook);
+        }
+
+        let watch = WatchProcess::start(&mut command);
+
+        let first_status = watch.next_status(Duration::from_secs(120));
+        assert_eq!(first_status.as_deref(), Some("compiled successfully"));
+        let first = std::fs::read(&out).expect("pdf should exist after the first compilation");
+
+        // Editing a dependency triggers another compilation and export. The
+        // file watches are installed shortly after the first compilation, so
+        // an edit that comes too early is repeated.
+        let chapter = book.join("chapters/chapter2.typ");
+        let mut second_status = None;
+        for _ in 0..6 {
+            let mut text = std::fs::read_to_string(&chapter).expect("should read chapter");
+            text.push_str("\nAppended while watching.\n");
+            std::fs::write(&chapter, text).expect("should edit chapter");
+            second_status = watch.next_status(Duration::from_secs(10));
+            if second_status.is_some() {
+                break;
+            }
+        }
+        assert_eq!(second_status.as_deref(), Some("compiled successfully"));
+        let second = std::fs::read(&out).expect("pdf should exist after the second compilation");
+        assert_ne!(
+            first, second,
+            "the pdf should be exported again with the edited chapter"
+        );
+
+        // A slow compilation can make the loop above edit twice, so this
+        // counts at least two exports.
+        if cfg!(unix) {
+            let log = std::fs::read_to_string(&exports_log).expect("hook should have run");
+            let exports: Vec<&str> = log.lines().collect();
+            assert!(exports.len() >= 2, "hook should run per export: {log}");
+            assert!(
+                exports.iter().all(|path| *path == out.to_str().unwrap()),
+                "hook should get the written file: {log}"
+            );
+        }
+
+        Ok(())
+    })
+    .expect("test should succeed");
+}
+
+/// Changes that arrive during an export wait for it, so hooks never overlap.
+#[cfg(unix)]
+#[test]
+fn test_compile_watch_exports_one_at_a_time() {
+    use std::time::Duration;
+
+    let cwd = GIT_ROOT.clone();
+    let root = cwd.join("target/e2e/tinymist-cli");
+
+    std::env::set_current_dir(&cwd).expect("should change current directory");
+    tinymist_std::fs::paths::temp_dir_in(root, |tmp| {
+        let tmp = tmp.clean();
+        let (main, out) = (tmp.join("main.typ"), tmp.join("out.html"));
+        std::fs::write(&main, "= Heading\n").expect("should write document");
+
+        let exports_log = tmp.join("exports.log");
+        let hook = tmp.join("hook.sh");
+        let log = exports_log.display();
+        let script =
+            format!("#!/bin/sh\necho start >> \"{log}\"\nsleep 1\necho end >> \"{log}\"\n");
+        write_hook(&hook, &script);
+
+        let watch = WatchProcess::start(
+            cli()
+                .arg("compile")
+                .arg("--watch")
+                .arg("--root")
+                .arg(&tmp)
+                .arg(&main)
+                .arg(&out)
+                .arg("--on-export")
+                .arg(&hook),
+        );
+        let first_status = watch.next_status(Duration::from_secs(120));
+        assert_eq!(first_status.as_deref(), Some("compiled successfully"));
+
+        // Three changes inside the duration of one hook.
+        for version in 1..=3 {
+            std::fs::write(&main, format!("Version {version}\n")).expect("should edit document");
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        while watch.next_status(Duration::from_secs(3)).is_some() {}
+
+        let log = std::fs::read_to_string(&exports_log).expect("hook should have run");
+        let events: Vec<&str> = log.lines().collect();
+        assert!(events.len() > 2, "changes should export again: {log}");
+        for event in events.chunks(2) {
+            assert_eq!(event, ["start", "end"], "hooks should not overlap: {log}");
+        }
+        let output = std::fs::read_to_string(&out).expect("should read the output");
+        assert!(output.contains("Version 3"), "the newest version: {output}");
+
+        Ok(())
+    })
+    .expect("test should succeed");
+}
+
+/// Each version's diagnostics are printed once, followed by its status, and
+/// versions are reported in order, even if a version breaks while the previous
+/// one is still being exported.
+#[cfg(unix)]
+#[test]
+fn test_compile_watch_reports_in_order() {
+    use std::time::Duration;
+
+    const TIMEOUT: Duration = Duration::from_secs(120);
+
+    let root = GIT_ROOT.join("target/e2e/tinymist-cli");
+    tinymist_std::fs::paths::temp_dir_in(root, |tmp| {
+        let tmp = tmp.clean();
+        let (main, out) = (tmp.join("main.typ"), tmp.join("out.html"));
+        let write = |text: &str| {
+            let source = format!("#set text(font: \"no-such-font\")\n{text}\n");
+            std::fs::write(&main, source).expect("should write document");
+        };
+        let output = || std::fs::read_to_string(&out).expect("should read the output");
+
+        // Reads stdin to its end, which must not block.
+        let (hook, started) = (tmp.join("hook.sh"), tmp.join("started"));
+        let script = format!(
+            "#!/bin/sh\ncat\necho >> \"{}\"\nsleep 1\n",
+            started.display()
+        );
+        write_hook(&hook, &script);
+        let hook_runs =
+            || std::fs::read_to_string(&started).map_or(0, |started| started.lines().count());
+
+        write("First");
+        let watch = WatchProcess::start(
+            cli()
+                .arg("compile")
+                .arg("--watch")
+                .arg(&main)
+                .arg(&out)
+                .arg("--on-export")
+                .arg(&hook),
+        );
+        let next = || {
+            let report = watch.next_report(TIMEOUT).expect("should report a status");
+            let text = report.join("\n");
+            let count = |message| text.matches(message).count();
+            let warnings = count("warning: unknown font family");
+            let errors = count("error: unknown variable");
+            (warnings, errors, report.last().cloned().unwrap_or_default())
+        };
+
+        let success = "compiled successfully".to_string();
+        assert_eq!(next(), (1, 0, success.clone()));
+        assert!(output().contains("First"));
+
+        // The file watches are installed shortly after the first compilation.
+        std::thread::sleep(Duration::from_secs(1));
+        write("Second");
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        while hook_runs() < 2 {
+            assert!(std::time::Instant::now() < deadline, "should export again");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        write("#undefined");
+        assert_eq!(next(), (1, 0, success.clone()));
+        let (_, errors, status) = next();
+        assert_eq!((errors, &*status), (1, "compiled with errors"));
+        assert!(output().contains("Second"), "the last good output is kept");
+        assert_eq!(hook_runs(), 2, "no hook for a version with errors");
+
+        write("Third");
+        assert_eq!(next(), (1, 0, success));
+        assert!(output().contains("Third"));
+
+        Ok(())
+    })
+    .expect("test should succeed");
+}
+
+/// A bundle is compiled as a bundle. Its export needs a feature that `compile`
+/// cannot enable yet, so this compares the errors.
+#[test]
+fn test_compile_watch_bundle() {
+    let root = GIT_ROOT.join("target/e2e/tinymist-cli");
+    tinymist_std::fs::paths::temp_dir_in(root, |tmp| {
+        let tmp = tmp.clean();
+        std::fs::write(tmp.join("main.typ"), "#asset(\"a.txt\", \"A\")\n")
+            .expect("should write document");
+
+        let bundle = |watch: &[&str]| {
+            let mut command = cli();
+            command.current_dir(&tmp).env_remove("TYPST_FEATURES");
+            command.args(["compile", "--format", "bundle", "main.typ", "out"]);
+            command.args(watch);
+            command
+        };
+        let one_shot = bundle(&[]).output().expect("should run compile");
+        let one_shot = String::from_utf8_lossy(&one_shot.stderr);
+
+        let watch = WatchProcess::start(&mut bundle(&["--watch"]));
+        let mut report = watch
+            .next_report(std::time::Duration::from_secs(120))
+            .expect("should report a status");
+        assert_eq!(report.pop().as_deref(), Some("compiled with errors"));
+        assert_eq!(report, one_shot.lines().collect::<Vec<_>>());
+
+        Ok(())
+    })
+    .expect("test should succeed");
+}
+
+/// `--save-lock` records the same project as in a run without `--watch`.
+#[test]
+fn test_compile_watch_saves_lock() {
+    use std::time::Duration;
+
+    const ARGS: [&str; 6] = ["--name", "book", "--input", "k=v", "main.typ", "out.pdf"];
+
+    let cwd = GIT_ROOT.clone();
+    let root = cwd.join("target/e2e/tinymist-cli");
+
+    std::env::set_current_dir(&cwd).expect("should change current directory");
+    tinymist_std::fs::paths::temp_dir_in(root, |tmp| {
+        let tmp = tmp.clean();
+        std::fs::write(tmp.join("main.typ"), "= Heading\n").expect("should write document");
+        let lock = tmp.join("tinymist.lock");
+
+        let status = cli()
+            .current_dir(&tmp)
+            .args(["compile", "--save-lock"])
+            .args(ARGS)
+            .status()
+            .expect("should run compile");
+        assert!(status.success());
+        let one_shot = std::fs::read_to_string(&lock).expect("should write lock file");
+        std::fs::remove_file(&lock).expect("should remove lock file");
+
+        let mut command = cli();
+        command
+            .current_dir(&tmp)
+            .args(["compile", "--watch", "--save-lock"])
+            .args(ARGS);
+        let watch = WatchProcess::start(&mut command);
+        let status = watch.next_status(Duration::from_secs(120));
+        assert_eq!(status.as_deref(), Some("compiled successfully"));
+
+        let watched = std::fs::read_to_string(&lock).expect("should write lock file");
+        assert_eq!(watched, one_shot);
 
         Ok(())
     })
