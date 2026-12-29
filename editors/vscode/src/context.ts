@@ -6,6 +6,9 @@ import { isTypstDocument } from "./util";
  */
 let activeEditor: vscode.TextEditor | undefined;
 
+// Remember only the last focused editor without keeping a closed editor alive.
+let lastFocused = new WeakSet<vscode.TextEditor>();
+
 export class IContext {
   subscriptions: vscode.Disposable[];
 
@@ -14,10 +17,14 @@ export class IContext {
   constructor(public context: vscode.ExtensionContext) {
     this.subscriptions = context.subscriptions;
     this.fileLevelCodelens = [];
+    const initial = vscode.window.activeTextEditor;
+    lastFocused = new WeakSet(initial ? [initial] : []);
 
     // Tracks the active editor owning *typst language document*.
     context.subscriptions.push(
       vscode.window.onDidChangeActiveTextEditor((editor: vscode.TextEditor | undefined) => {
+        // A preview webview can take focus without activating another text editor.
+        if (editor) lastFocused = new WeakSet([editor]);
         if (isTypstDocument(editor?.document)) {
           activeEditor = editor;
         } else if (editor === undefined || activeEditor?.document.isClosed) {
@@ -25,6 +32,13 @@ export class IContext {
         }
       }),
     );
+  }
+
+  static previewColumn(document: vscode.TextDocument): vscode.ViewColumn | undefined {
+    if (document.isClosed) return undefined;
+    return vscode.window.visibleTextEditors.find(
+      (editor) => lastFocused.has(editor) && editor.document === document,
+    )?.viewColumn;
   }
 
   // todo: remove me
