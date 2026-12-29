@@ -380,7 +380,7 @@ mod tests {
     use std::task::{Context, Poll};
     use std::time::Duration;
 
-    use futures::{FutureExt, Sink, SinkExt, Stream};
+    use futures::{Sink, SinkExt, Stream};
     use reflexo_vec2svg::IncrSvgDocServer;
     use tinymist_std::typst::{TypstDocument, TypstPagedDocument};
     use tinymist_task::ExportTarget;
@@ -392,54 +392,49 @@ mod tests {
     };
     use crate::actor::webview::WebviewActor;
 
-    // Model a half-closed connection. Reads can still arrive after a broken pipe.
-    struct Socket {
-        incoming: mpsc::UnboundedReceiver<WsMessage>,
-        writes: usize,
+    // Reads from `incoming` (or stays pending when `None`) and fails writes to
+    // induce a broken-pipe error on a half-closed socket.
+    #[derive(Default)]
+    struct TestSocket {
+        incoming: Option<mpsc::UnboundedReceiver<WsMessage>>,
+        writes: Vec<WsMessage>,
     }
 
-    impl Socket {
-        fn new(incoming: mpsc::UnboundedReceiver<WsMessage>) -> Self {
-            Self {
-                incoming,
-                writes: 0,
+    impl Stream for TestSocket {
+        type Item = Result<WsMessage, Error>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            match self.incoming.as_mut() {
+                Some(rx) => rx.poll_recv(cx).map(|msg| msg.map(Ok)),
+                None => Poll::Pending,
             }
         }
     }
 
-    impl Stream for Socket {
-        type Item = Result<WsMessage, Error>;
+    impl Sink<WsMessage> for TestSocket {
+        type Error = Error;
 
-        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            self.incoming.poll_recv(cx).map(|msg| msg.map(Ok))
-        }
-    }
-
-    impl Sink<WsMessage> for Socket {
-        type Error = ();
-
-        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Error>> {
             Poll::Ready(Ok(()))
         }
 
-        fn start_send(mut self: Pin<&mut Self>, _: WsMessage) -> Result<(), ()> {
-            self.writes += 1;
-            Err(())
+        fn start_send(mut self: Pin<&mut Self>, msg: WsMessage) -> Result<(), Error> {
+            self.writes.push(msg);
+            Err(tinymist_std::error_once!("broken pipe"))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Error>> {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), ()>> {
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Error>> {
             Poll::Ready(Ok(()))
         }
     }
 
     #[tokio::test]
     async fn broken_pipe_stops_webview_before_next_frame() {
-        let (_peer, rx) = mpsc::unbounded_channel();
-        let mut socket = Socket::new(rx).sink_map_err(|_| tinymist_std::error_once!("broken pipe"));
+        let mut socket = TestSocket::default().sink_map_err(std::convert::identity);
         let (frames, incoming) = mpsc::unbounded_channel();
         let (tx, mailbox) = broadcast::channel(1);
         let actor = WebviewActor::new(
@@ -453,8 +448,14 @@ mod tests {
 
         frames.send(vec![1]).unwrap();
         frames.send(vec![2]).unwrap();
-        assert!(matches!(actor.run().now_or_never(), Some(Err(_))));
-        assert_eq!(socket.get_ref().writes, 1);
+        let result = tokio::time::timeout(Duration::from_secs(2), actor.run())
+            .await
+            .expect("webview actor did not stop after write error");
+        assert!(result.is_err());
+        assert!(matches!(
+            socket.get_ref().writes.as_slice(),
+            [WsMessage::Binary(frame)] if frame.as_ref() == [1]
+        ));
         assert!(frames.is_closed());
     }
 
@@ -471,29 +472,40 @@ mod tests {
         let mut previewer = builder.build(control, Arc::new(Editor)).await;
         let (streams, incoming) = mpsc::unbounded_channel();
         previewer.start_data_plane(incoming, |rx| {
-            Ok(Socket::new(rx).sink_map_err(|_| tinymist_std::error_once!("broken pipe")))
+            Ok(TestSocket {
+                incoming: Some(rx),
+                ..Default::default()
+            })
         });
 
-        let mut requests = render.subscribe();
-        let (peer, rx) = mpsc::unbounded_channel();
-        streams.send(std::future::ready(rx)).unwrap();
-        peer.send(WsMessage::Text("current".into())).unwrap();
-        let request = tokio::time::timeout(Duration::from_secs(2), requests.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(request.is_full_render());
-        drop(requests);
-        assert!(render.receiver_count() > 0);
+        let expected_receivers = match format {
+            ExportTarget::Paged => 2,
+            ExportTarget::Html => 1,
+            ExportTarget::Bundle => 0,
+        };
+        let cycles = if stop_with_open_socket { 1 } else { 2 };
+        for _ in 0..cycles {
+            let mut requests = render.subscribe();
+            let (peer, rx) = mpsc::unbounded_channel();
+            streams.send(std::future::ready(rx)).unwrap();
+            peer.send(WsMessage::Text("current".into())).unwrap();
+            let request = tokio::time::timeout(Duration::from_secs(2), requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(request.is_full_render());
+            drop(requests);
+            assert_eq!(render.receiver_count(), expected_receivers);
 
-        if stop_with_open_socket {
-            previewer.stop().await;
-        } else {
-            drop(peer);
+            if stop_with_open_socket {
+                previewer.stop().await;
+            } else {
+                drop(peer);
+            }
+            tokio::time::timeout(Duration::from_secs(2), render.closed())
+                .await
+                .expect("disconnected renderers still subscribed");
         }
-        tokio::time::timeout(Duration::from_secs(2), render.closed())
-            .await
-            .expect("disconnected renderers still subscribed");
         previewer.stop().await;
         previewer.join().await;
     }
