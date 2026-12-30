@@ -699,3 +699,51 @@ fn test_compile_save_lock() {
     })
     .expect("test should succeed");
 }
+
+/// The script from `generate-script` recreates the output of the tasks in
+/// `tinymist.lock`, and leaves the lock unchanged.
+#[cfg(unix)]
+#[test]
+fn test_generate_script() {
+    use std::process::Command;
+
+    use crate::artifact::CLI;
+
+    let root = GIT_ROOT.join("target/e2e/tinymist-cli");
+
+    tinymist_std::fs::paths::temp_dir_in(root, |tmp| {
+        let run = |cmd: &mut Command| {
+            let out = cmd.current_dir(tmp).output().expect("should spawn");
+            assert!(
+                out.status.success(),
+                "{cmd:?} failed:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        std::fs::write(tmp.join("main.typ"), "#set page(width: 1in, height: 1in)\n")?;
+        // A dot in the file stem must survive the round trip through the lock.
+        run(cli()
+            .args(["compile", "--save-lock", "main.typ", "doc.v2.png"])
+            .args(["--ppi", "72", "--when", "onSave"]));
+        let lock = std::fs::read_to_string(tmp.join("tinymist.lock"))?;
+
+        run(cli().args(["generate-script", "bash"]));
+        std::fs::remove_file(tmp.join("doc.v2.png"))?;
+
+        // The script calls `tinymist` from `PATH`.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = std::iter::once(CLI.parent().expect("cli has a parent").to_path_buf())
+            .chain(std::env::split_paths(&path));
+        let path = std::env::join_paths(dirs).expect("should join PATH");
+        run(Command::new("bash").arg("build.sh").env("PATH", path));
+
+        // A PNG stores its width and height as big-endian `u32`s at byte 16.
+        let png = std::fs::read(tmp.join("doc.v2.png"))?;
+        assert_eq!(png[16..24], [0, 0, 0, 72, 0, 0, 0, 72]);
+        assert_eq!(std::fs::read_to_string(tmp.join("tinymist.lock"))?, lock);
+
+        Ok(())
+    })
+    .expect("test should succeed");
+}
