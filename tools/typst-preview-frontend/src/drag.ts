@@ -4,10 +4,17 @@ export function setupDrag() {
   let containerElement: HTMLElement | null = null;
   let scrollElement: HTMLElement | null = null;
   const mouseMoveHandler = function (e: MouseEvent) {
+    // The mouse may have been released outside the webview.
+    if (!e.buttons) return mouseUpHandler();
+
     // How far the mouse has been moved
     const dx = e.clientX - lastPos.x;
     const dy = e.clientY - lastPos.y;
 
+    if (!dx && !dy) return;
+
+    // Wait for movement so a click still reaches the original page element.
+    if (!moved) containerElement!.classList.add("dragging");
     scrollElement!.scrollBy(-dx, -dy);
     lastPos = {
       x: e.clientX,
@@ -29,11 +36,12 @@ export function setupDrag() {
   const mouseUpHandler = function () {
     document.removeEventListener("mousemove", mouseMoveHandler);
     document.removeEventListener("mouseup", mouseUpHandler);
+    window.removeEventListener("blur", mouseUpHandler);
+    containerElement?.classList.remove("dragging");
     if (!goodDrag(containerElement)) return;
     if (!moved) {
       document.getSelection()?.removeAllRanges();
     }
-    containerElement.style.cursor = "grab";
   };
   const mouseDownHandler = function (e: MouseEvent) {
     lastPos = {
@@ -53,11 +61,11 @@ export function setupDrag() {
       return;
     }
     e.preventDefault();
-    containerElement.style.cursor = "grabbing";
     moved = false;
 
     document.addEventListener("mousemove", mouseMoveHandler);
     document.addEventListener("mouseup", mouseUpHandler);
+    window.addEventListener("blur", mouseUpHandler);
   };
   document.addEventListener("DOMContentLoaded", () => {
     containerElement = document.getElementById("typst-container");
