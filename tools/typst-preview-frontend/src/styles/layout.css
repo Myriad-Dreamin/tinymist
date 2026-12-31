@@ -20,6 +20,15 @@
   cursor: grab;
 }
 
+/* Changing the inherited cursor on the container restyles the entire SVG. */
+#typst-container.dragging::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+  cursor: grabbing;
+}
+
 #typst-container.mode-doc {
   margin: 0 auto;
   margin-top: -1px;
