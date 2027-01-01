@@ -23,6 +23,6 @@ input_file: crates/tinymist-query/src/fixtures/type_check/loop_unknown_then_fina
 131..141 -> @v"out".insert
 131..147 -> Any
 142..143 -> @k
-145..146 -> @v
-152..153 -> @v
+145..146 -> (~Auto & @v)
+152..153 -> (~Auto & @v)
 160..163 -> @out

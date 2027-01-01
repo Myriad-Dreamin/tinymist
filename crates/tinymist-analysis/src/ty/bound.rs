@@ -10,6 +10,12 @@ pub trait BoundChecker: Sized + TyCtx {
     /// Collects the bounds of a type.
     fn collect(&mut self, ty: &Ty, pol: bool);
 
+    /// Collects the bounds of a type while preserving the active traversal
+    /// context (cycle guard, step budget, and recursion depth limit).
+    fn collect_with_ctx(&mut self, ty: &Ty, pol: bool, _ctx: &mut BoundCheckContext) {
+        self.collect(ty, pol);
+    }
+
     /// Checks the bounds of a variable.
     fn check_var(&mut self, u: &Interned<TypeVar>, pol: bool, ctx: &mut BoundCheckContext) {
         ctx.check_var_rec(u, pol, self);
@@ -74,7 +80,7 @@ impl DocSource {
 impl Ty {
     /// Checks if the given type has bounds (is combinated).
     pub fn has_bounds(&self) -> bool {
-        matches!(self, Ty::Union(_) | Ty::Let(_) | Ty::Var(_))
+        matches!(self, Ty::Union(_) | Ty::Inter(_) | Ty::Let(_) | Ty::Var(_))
     }
 
     /// Converts a type to doc source.
@@ -104,13 +110,14 @@ impl Ty {
             }
             match ty {
                 Any | Boolean(_) | If(..) | Builtin(..) | Value(..) => {}
-                Dict(..) | Array(..) | Tuple(..) | Func(..) | Args(..) | Pattern(..) => {}
-                Unary(..) | Binary(..) => {}
+                Dict(..) | WithRecord(..) | Array(..) | Tuple(..) | Func(..) | Args(..)
+                | Pattern(..) => {}
+                Unary(..) | Binary(..) | Neg(..) => {}
                 Param(ty) => {
                     // todo: doc source can be param ty
                     collect(&ty.ty, results);
                 }
-                Union(ty) => {
+                Union(ty) | Inter(ty) => {
                     for ty in ty.iter() {
                         collect(ty, results);
                     }
@@ -153,15 +160,49 @@ impl Ty {
 #[derive(Default)]
 pub struct BoundCheckContext {
     visiting: FxHashSet<(DeclExpr, bool)>,
+    visited_nodes: FxHashSet<(std::mem::Discriminant<Ty>, usize, bool)>,
+    kept_temps: Vec<Ty>,
     steps: usize,
+    depth: usize,
+    shadow_depth: usize,
 }
 
 impl BoundCheckContext {
     const STEP_BUDGET: usize = 100_000;
+    const MAX_DEPTH: usize = 64;
 
-    fn enter(&mut self) -> bool {
+    /// Enters one traversal step, enforcing both total step and recursion depth
+    /// limits. Callers that receive `true` must pair it with [`Self::leave`].
+    pub fn enter(&mut self) -> bool {
+        if self.steps >= Self::STEP_BUDGET || self.depth >= Self::MAX_DEPTH {
+            return false;
+        }
         self.steps += 1;
-        self.steps <= Self::STEP_BUDGET
+        self.depth += 1;
+        true
+    }
+
+    /// Leaves one traversal step previously entered via [`Self::enter`].
+    pub fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    /// Pins a temporary `Ty` (e.g. from `normalize_boolean`) for the lifetime
+    /// of this traversal so `interned_id()` raw addresses cannot be recycled.
+    pub(crate) fn keep_temp(&mut self, ty: Ty) {
+        self.kept_temps.push(ty);
+    }
+
+    /// Enters a context-dependent scope (e.g. `WithRecord` field shadowing or
+    /// `With` partial-application args) where node-level memoization must be
+    /// bypassed so scoped visits do not suppress other contexts.
+    pub(crate) fn enter_shadow(&mut self) {
+        self.shadow_depth += 1;
+    }
+
+    /// Leaves a field-shadowing scope entered via [`Self::enter_shadow`].
+    pub(crate) fn leave_shadow(&mut self) {
+        self.shadow_depth = self.shadow_depth.saturating_sub(1);
     }
 
     /// Checks the bounds of multiple types.
@@ -184,6 +225,7 @@ impl BoundCheckContext {
 
         let key = (u.def.clone(), pol);
         if !self.visiting.insert(key.clone()) {
+            self.leave();
             return;
         }
 
@@ -193,17 +235,45 @@ impl BoundCheckContext {
         }
 
         self.visiting.remove(&key);
+        self.leave();
     }
 
     /// Checks the bounds of a type.
-    fn ty(&mut self, ty: &Ty, pol: bool, checker: &mut impl BoundChecker) {
+    pub fn ty(&mut self, ty: &Ty, pol: bool, checker: &mut impl BoundChecker) {
         if !self.enter() {
+            return;
+        }
+
+        if self.shadow_depth == 0
+            && matches!(ty, Ty::Union(_) | Ty::Inter(_) | Ty::Let(_))
+            && let Some((disc, addr)) = ty.interned_id()
+            && !self.visited_nodes.insert((disc, addr, pol))
+        {
+            self.leave();
             return;
         }
 
         match ty {
             Ty::Union(u) => {
                 self.tys(u.iter(), pol, checker);
+            }
+            Ty::Inter(u) => {
+                let norm = super::dnf::normalize_boolean(ty);
+                if matches!(norm, Ty::Builtin(BuiltinTy::Never)) {
+                    // Contradictory intersection has no inhabited surface.
+                } else if norm != *ty {
+                    self.keep_temp(norm.clone());
+                    self.ty(&norm, pol, checker);
+                } else {
+                    self.tys(u.iter(), pol, checker);
+                }
+            }
+            Ty::Neg(_) => {
+                let norm = super::dnf::normalize_boolean(ty);
+                if !matches!(norm, Ty::Builtin(BuiltinTy::Never)) && norm != *ty {
+                    self.keep_temp(norm.clone());
+                    self.ty(&norm, pol, checker);
+                }
             }
             Ty::Let(u) => {
                 self.tys(u.ubs.iter(), pol, checker);
@@ -215,8 +285,10 @@ impl BoundCheckContext {
             // Ty::Unary(_) => {}
             // Ty::Binary(_) => {}
             // Ty::If(_) => {}
-            ty => checker.collect(ty, pol),
+            ty => checker.collect_with_ctx(ty, pol, self),
         }
+
+        self.leave();
     }
 }
 

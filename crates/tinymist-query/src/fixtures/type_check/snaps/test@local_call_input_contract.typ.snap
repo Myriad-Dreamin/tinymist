@@ -95,7 +95,7 @@ input_file: crates/tinymist-query/src/fixtures/type_check/local_call_input_contr
 750..762 -> Type(array)
 768..778 -> @normalized
 781..790 -> @normalize
-781..792 -> Type(array)
+781..792 -> ( ⪰ Type(array) ⪯ Any & Any)
 798..806 -> @consumed
 809..833 -> @consume-before-overwrite
 809..841 -> None

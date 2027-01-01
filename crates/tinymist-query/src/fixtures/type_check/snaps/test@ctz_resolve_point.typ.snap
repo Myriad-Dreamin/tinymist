@@ -7,7 +7,7 @@ input_file: crates/tinymist-query/src/fixtures/type_check/ctz_resolve_point.typ
 "ctx" = Any
 "ctz-resolve-point" = (@ctx, @p) => Any
 "ctx" = Any
-"p" = ( ⪰ Any | Type(str))
+"p" = Type(str)
 "points" = Any
 "point" = Any
 "ctz-resolve-vector" = (@ctx, @vector) => (TypeBinary { operands: (Any, Any), op: Sub }, TypeBinary { operands: (Any, Any), op: Sub }, 0, )
@@ -34,17 +34,17 @@ input_file: crates/tinymist-query/src/fixtures/type_check/ctz_resolve_point.typ
 156..170 -> @ctz-get-points
 156..175 -> Any
 171..174 -> @ctx
-183..184 -> @p
+183..184 -> (Type(str) & @p)
 188..194 -> @points
 210..216 -> @points
 210..219 -> @v"points".at
 210..222 -> Any
-220..221 -> @p
+220..221 -> (Type(str) & @p)
 241..246 -> @point
 250..268 -> Any.resolve
 250..276 -> Any
 269..272 -> @ctx
-274..275 -> @p
+274..275 -> (Type(str) & @p)
 288..293 -> @point
 300..305 -> Func(panic)
 300..329 -> Never
@@ -53,14 +53,14 @@ input_file: crates/tinymist-query/src/fixtures/type_check/ctz_resolve_point.typ
 362..368 -> @vector
 380..382 -> @v1
 385..402 -> @ctz-resolve-point
-385..421 -> (Any | Any)
+385..421 -> Any
 403..406 -> @ctx
 408..414 -> @vector
 408..417 -> @v"vector".at
 408..420 -> Any
 428..430 -> @v2
 433..450 -> @ctz-resolve-point
-433..469 -> (Any | Any)
+433..469 -> Any
 451..454 -> @ctx
 456..462 -> @vector
 456..465 -> @v"vector".at

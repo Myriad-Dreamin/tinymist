@@ -27,7 +27,7 @@ input_file: crates/tinymist-query/src/fixtures/type_check/confusing-name.typ
 95..111 -> {"submit-date": 0}
 114..118 -> @info
 121..122 -> @x
-121..140 -> Any
+121..140 -> @ret
 123..131 -> Type(datetime)
 123..137 -> (Func(today) | (Func(today) | Type(datetime).today))
 123..139 -> Type(datetime)

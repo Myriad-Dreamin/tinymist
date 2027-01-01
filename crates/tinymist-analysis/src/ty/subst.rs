@@ -57,8 +57,11 @@ impl Sig<'_> {
             .cloned()
             .collect::<Vec<_>>();
 
-        let rest_named = args
-            .named_params()
+        let rest_named = withs
+            .into_iter()
+            .flat_map(|withs| withs.iter().rev())
+            .flat_map(|with| with.named_params())
+            .chain(args.named_params())
             .filter(|(name, _)| sig.named(name).is_none())
             .map(|(name, ty)| (name.clone(), ty.clone()))
             .collect::<Vec<_>>();

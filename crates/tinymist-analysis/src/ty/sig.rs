@@ -1,6 +1,6 @@
 use typst::foundations::{Func, Value};
 
-use super::BoundChecker;
+use super::{BoundCheckContext, BoundChecker};
 use crate::ty::prelude::*;
 
 /// A signature.
@@ -124,7 +124,8 @@ impl Ty {
             at: TyRef::new(Ty::Any),
         };
 
-        SigCheckDriver { ctx, checker }.ty(self, pol);
+        let mut bctx = BoundCheckContext::default();
+        SigCheckDriver { ctx, checker }.ty(self, pol, &mut bctx);
     }
 
     /// Get the signature representation of the given type.
@@ -201,8 +202,11 @@ impl SigCheckDriver<'_> {
     }
 
     /// Checks the signature of the given type.
-    fn ty(&mut self, at: &Ty, pol: bool) {
+    fn ty(&mut self, at: &Ty, pol: bool, bctx: &mut BoundCheckContext) {
         crate::log_debug_ct!("check sig: {at:?}");
+        if !bctx.enter() {
+            return;
+        }
         match at {
             Ty::Builtin(BuiltinTy::Stroke) if self.dict_as_sig() => {
                 self.checker
@@ -269,37 +273,58 @@ impl SigCheckDriver<'_> {
                 // self.check_dict_signature(sig, pol, self.checker);
                 self.checker.check(Sig::DictCons(sig), &mut self.ctx, pol);
             }
+            Ty::WithRecord(ext) if self.dict_as_sig() => {
+                if let Ty::Dict(base) = ext.base.as_ref() {
+                    let merged = base.merge_override(&ext.fields);
+                    self.checker
+                        .check(Sig::DictCons(&merged), &mut self.ctx, pol);
+                } else {
+                    self.checker
+                        .check(Sig::DictCons(&ext.fields), &mut self.ctx, pol);
+                    self.ty(&ext.base, pol, bctx);
+                }
+            }
             Ty::With(sig) if self.func_as_sig() => {
                 self.ctx.args.push(sig.with.clone());
-                self.ty(&sig.sig, pol);
+                bctx.enter_shadow();
+                self.ty(&sig.sig, pol, bctx);
+                bctx.leave_shadow();
                 self.ctx.args.pop();
             }
-            Ty::Select(sel) => sel.ty.bounds(
-                pol,
-                &mut MethodDriver {
+            Ty::Select(sel) => {
+                let mut driver = MethodDriver {
                     driver: self,
                     receiver: sel.ty.as_ref(),
                     method: &sel.select,
-                },
-            ),
+                };
+                bctx.enter_shadow();
+                bctx.ty(&sel.ty, pol, &mut driver);
+                bctx.leave_shadow();
+            }
             // todo: calculate these operators
             Ty::Unary(_) => {}
             Ty::Binary(_) => {}
             Ty::If(_) => {}
             Ty::Param(param) => {
                 // todo: keep type information
-                self.ty(&param.ty, pol);
+                self.ty(&param.ty, pol, bctx);
             }
-            _ if at.has_bounds() => at.bounds(pol, self),
+            _ if at.has_bounds() => bctx.ty(at, pol, self),
             _ => {}
         }
+        bctx.leave();
     }
 }
 
 impl BoundChecker for SigCheckDriver<'_> {
     fn collect(&mut self, ty: &Ty, pol: bool) {
+        let mut bctx = BoundCheckContext::default();
+        self.collect_with_ctx(ty, pol, &mut bctx);
+    }
+
+    fn collect_with_ctx(&mut self, ty: &Ty, pol: bool, ctx: &mut BoundCheckContext) {
         crate::log_debug_ct!("sig bounds: {ty:?}");
-        self.ty(ty, pol);
+        self.ty(ty, pol, ctx);
     }
 }
 
@@ -340,6 +365,11 @@ impl MethodDriver<'_, '_> {
 
 impl BoundChecker for MethodDriver<'_, '_> {
     fn collect(&mut self, ty: &Ty, pol: bool) {
+        let mut ctx = BoundCheckContext::default();
+        self.collect_with_ctx(ty, pol, &mut ctx);
+    }
+
+    fn collect_with_ctx(&mut self, ty: &Ty, pol: bool, ctx: &mut BoundCheckContext) {
         crate::log_debug_ct!("check method: {ty:?}.{}", self.method.as_ref());
         match ty {
             // todo: deduplicate checking early
@@ -387,15 +417,17 @@ impl BoundChecker for MethodDriver<'_, '_> {
             }
             Ty::With(w) => {
                 self.driver.ctx.args.push(w.with.clone());
-                w.sig.bounds(pol, self);
+                ctx.enter_shadow();
+                ctx.ty(&w.sig, pol, self);
+                ctx.leave_shadow();
                 self.driver.ctx.args.pop();
             }
             Ty::Tuple(..) => self.array_method(ty, pol),
             Ty::Array(..) => self.array_method(ty, pol),
             Ty::Args(..) | Ty::Builtin(BuiltinTy::Args) => self.arguments_method(pol),
             Ty::If(if_ty) => {
-                self.collect(&if_ty.then, pol);
-                self.collect(&if_ty.else_, pol);
+                ctx.ty(&if_ty.then, pol, self);
+                ctx.ty(&if_ty.else_, pol, self);
             }
             // todo: general select operator
             _ => {}

@@ -364,6 +364,11 @@ impl BoundChecker for AliasStackChecker<'_, '_> {
     }
 
     fn collect(&mut self, ty: &Ty, pol: bool) {
+        let mut ctx = BoundCheckContext::default();
+        self.collect_with_ctx(ty, pol, &mut ctx);
+    }
+
+    fn collect_with_ctx(&mut self, ty: &Ty, pol: bool, ctx: &mut BoundCheckContext) {
         if self.res.is_some() {
             return;
         }
@@ -373,15 +378,14 @@ impl BoundChecker for AliasStackChecker<'_, '_> {
                 crate::log_debug_ct!("collecting with {ty:?} {pol:?}");
                 self.stack.last_mut().unwrap().1 = Some(w.clone());
                 self.checking_with = false;
-                w.sig.bounds(pol, self);
+                ctx.ty(&w.sig, pol, self);
                 self.checking_with = true;
             }
             (false, ty) => {
                 if let Some(src) = ty.as_source() {
                     match src {
                         DocSource::Var(u) => {
-                            let mut ctx = BoundCheckContext::default();
-                            self.check_var(&u, pol, &mut ctx);
+                            self.check_var(&u, pol, ctx);
                         }
                         src @ (DocSource::Builtin(..) | DocSource::Ins(..)) => {
                             if let Some(func) = src.as_func() {

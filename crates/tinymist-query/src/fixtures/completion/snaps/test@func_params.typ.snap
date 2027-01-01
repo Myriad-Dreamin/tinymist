@@ -16,7 +16,7 @@ input_file: crates/tinymist-query/src/fixtures/completion/func_params.typ
     "kind": 3,
     "label": "aa",
     "labelDetails": {
-     "description": "(any, any, any) => any"
+     "description": "(any, () => any, any) => any"
     },
     "sortText": "000",
     "textEdit": {
@@ -76,14 +76,14 @@ input_file: crates/tinymist-query/src/fixtures/completion/func_params.typ
     }
    },
    {
-    "kind": 6,
+    "kind": 3,
     "label": "aac",
     "labelDetails": {
-     "description": "any"
+     "description": "() => any"
     },
     "sortText": "003",
     "textEdit": {
-     "newText": "aac",
+     "newText": "aac()${1:}",
      "range": {
       "end": {
        "character": 5,
@@ -123,14 +123,14 @@ input_file: crates/tinymist-query/src/fixtures/completion/func_params.typ
     }
    },
    {
-    "kind": 6,
+    "kind": 3,
     "label": "aac",
     "labelDetails": {
-     "description": "any"
+     "description": "() => any"
     },
     "sortText": "003",
     "textEdit": {
-     "newText": "aac",
+     "newText": "aac()${1:}",
      "range": {
       "end": {
        "character": 5,

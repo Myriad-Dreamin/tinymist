@@ -14,6 +14,21 @@ pub trait TyMutator {
         match ty {
             Value(..) | Any | Boolean(..) | Builtin(..) => None,
             Union(v) => Some(Union(self.mutate_vec(v, pol)?)),
+            Inter(v) => Some(Ty::from_inter(self.mutate_vec(v, pol)?.iter().cloned())),
+            Neg(inner) => Some(Neg(self.mutate(inner, !pol)?.into())),
+            WithRecord(ext) => {
+                let base = self.mutate(&ext.base, pol);
+                let fields = self.mutate_record(&ext.fields, pol);
+                if base.is_none() && fields.is_none() {
+                    None
+                } else {
+                    let base = base.unwrap_or_else(|| ext.base.as_ref().clone());
+                    let fields = fields
+                        .map(Interned::new)
+                        .unwrap_or_else(|| ext.fields.clone());
+                    Some(WithRecord(RecordExtTy::new(base.into(), fields)))
+                }
+            }
             Var(..) | Let(..) => None,
             Array(arr) => Some(Array(self.mutate(arr, pol)?.into())),
             Dict(dict) => Some(Dict(self.mutate_record(dict, pol)?.into())),
@@ -284,5 +299,223 @@ impl Ty {
     /// Mutates the given type.
     pub fn mutate(&self, pol: bool, checker: &mut impl TyMutator) -> Option<Ty> {
         checker.mutate(self, pol)
+    }
+
+    /// Maps immediate child types while tracking variance polarity (`pol`).
+    ///
+    /// Flips polarity for contravariant positions (`Func` inputs, `Neg` inner,
+    /// `Let` upper bounds) and preserves `self` without re-interning when no
+    /// child changes.
+    pub fn map_children_polar(&self, pol: bool, f: &mut impl FnMut(&Ty, bool) -> Ty) -> Ty {
+        fn map_slice(
+            items: &[Ty],
+            pol: bool,
+            f: &mut impl FnMut(&Ty, bool) -> Ty,
+        ) -> Option<Interned<Vec<Ty>>> {
+            let mut changed = false;
+            let next: Vec<Ty> = items
+                .iter()
+                .map(|t| {
+                    let nt = f(t, pol);
+                    if nt != *t {
+                        changed = true;
+                    }
+                    nt
+                })
+                .collect();
+            changed.then(|| next.into())
+        }
+
+        match self {
+            Ty::Any | Ty::Boolean(_) | Ty::Builtin(_) | Ty::Value(_) | Ty::Var(_) => self.clone(),
+            Ty::Func(sig) => {
+                let inputs = map_slice(&sig.inputs, !pol, f);
+                let mut body_changed = false;
+                let body = sig.body.as_ref().map(|b| {
+                    let nb = f(b, pol);
+                    if nb != *b {
+                        body_changed = true;
+                    }
+                    nb
+                });
+                if inputs.is_none() && !body_changed {
+                    self.clone()
+                } else {
+                    let mut next = sig.as_ref().clone();
+                    if let Some(inputs) = inputs {
+                        next.inputs = inputs;
+                    }
+                    next.body = body;
+                    Ty::Func(next.into())
+                }
+            }
+            Ty::Args(sig) | Ty::Pattern(sig) => {
+                let inputs = map_slice(&sig.inputs, pol, f);
+                let mut body_changed = false;
+                let body = sig.body.as_ref().map(|b| {
+                    let nb = f(b, pol);
+                    if nb != *b {
+                        body_changed = true;
+                    }
+                    nb
+                });
+                if inputs.is_none() && !body_changed {
+                    self.clone()
+                } else {
+                    let mut next = sig.as_ref().clone();
+                    if let Some(inputs) = inputs {
+                        next.inputs = inputs;
+                    }
+                    next.body = body;
+                    if matches!(self, Ty::Args(_)) {
+                        Ty::Args(next.into())
+                    } else {
+                        Ty::Pattern(next.into())
+                    }
+                }
+            }
+            Ty::With(with) => {
+                let nsig = f(&with.sig, pol);
+                let sig_changed = nsig != *with.sig;
+                let inputs = map_slice(&with.with.inputs, pol, f);
+                let mut body_changed = false;
+                let body = with.with.body.as_ref().map(|b| {
+                    let nb = f(b, pol);
+                    if nb != *b {
+                        body_changed = true;
+                    }
+                    nb
+                });
+                if !sig_changed && inputs.is_none() && !body_changed {
+                    self.clone()
+                } else {
+                    let mut next_with = with.with.as_ref().clone();
+                    if let Some(inputs) = inputs {
+                        next_with.inputs = inputs;
+                    }
+                    next_with.body = body;
+                    Ty::With(SigWithTy::new(nsig.into(), next_with.into()))
+                }
+            }
+            Ty::Dict(rec) => match map_slice(&rec.types, pol, f) {
+                Some(types) => {
+                    let mut next = rec.as_ref().clone();
+                    next.types = types;
+                    Ty::Dict(next.into())
+                }
+                None => self.clone(),
+            },
+            Ty::WithRecord(ext) => {
+                let nbase = f(&ext.base, pol);
+                let base_changed = nbase != *ext.base;
+                let types = map_slice(&ext.fields.types, pol, f);
+                if !base_changed && types.is_none() {
+                    self.clone()
+                } else {
+                    let fields = match types {
+                        Some(types) => {
+                            let mut next = ext.fields.as_ref().clone();
+                            next.types = types;
+                            next.into()
+                        }
+                        None => ext.fields.clone(),
+                    };
+                    Ty::WithRecord(RecordExtTy::new(nbase.into(), fields))
+                }
+            }
+            Ty::Array(elem) => {
+                let ne = f(elem, pol);
+                if ne == **elem {
+                    self.clone()
+                } else {
+                    Ty::Array(ne.into())
+                }
+            }
+            Ty::Tuple(elems) => match map_slice(elems, pol, f) {
+                Some(next) => Ty::Tuple(next),
+                None => self.clone(),
+            },
+            Ty::Union(items) => match map_slice(items, pol, f) {
+                Some(next) => Ty::Union(next),
+                None => self.clone(),
+            },
+            Ty::Inter(items) => match map_slice(items, pol, f) {
+                Some(next) => Ty::from_inter(next.iter().cloned()),
+                None => self.clone(),
+            },
+            Ty::Neg(inner) => {
+                let ni = f(inner, !pol);
+                if ni == **inner {
+                    self.clone()
+                } else {
+                    Ty::Neg(ni.into())
+                }
+            }
+            Ty::Param(p) => {
+                let nt = f(&p.ty, pol);
+                if nt == p.ty {
+                    self.clone()
+                } else {
+                    let mut next = p.as_ref().clone();
+                    next.ty = nt;
+                    Ty::Param(next.into())
+                }
+            }
+            Ty::Select(sel) => {
+                let nt = f(&sel.ty, pol);
+                if nt == *sel.ty {
+                    self.clone()
+                } else {
+                    Ty::Select(SelectTy::new(nt.into(), sel.select.clone()))
+                }
+            }
+            Ty::Unary(u) => {
+                let nl = f(&u.lhs, pol);
+                if nl == u.lhs {
+                    self.clone()
+                } else {
+                    Ty::Unary(TypeUnary::new(u.op, nl))
+                }
+            }
+            Ty::Binary(b) => {
+                let [l, r] = b.operands();
+                let nl = f(l, pol);
+                let nr = f(r, pol);
+                if nl == *l && nr == *r {
+                    self.clone()
+                } else {
+                    Ty::Binary(TypeBinary::new(b.op, nl, nr))
+                }
+            }
+            Ty::If(if_ty) => {
+                let nc = f(&if_ty.cond, pol);
+                let nt = f(&if_ty.then, pol);
+                let ne = f(&if_ty.else_, pol);
+                if nc == *if_ty.cond && nt == *if_ty.then && ne == *if_ty.else_ {
+                    self.clone()
+                } else {
+                    Ty::If(IfTy::new(nc.into(), nt.into(), ne.into()))
+                }
+            }
+            Ty::Let(bounds) => {
+                let lbs = map_slice(&bounds.lbs, pol, f);
+                let ubs = map_slice(&bounds.ubs, !pol, f);
+                if lbs.is_none() && ubs.is_none() {
+                    self.clone()
+                } else {
+                    Ty::Let(
+                        TypeBounds {
+                            lbs: lbs
+                                .map(|v| v.as_ref().clone())
+                                .unwrap_or_else(|| bounds.lbs.clone()),
+                            ubs: ubs
+                                .map(|v| v.as_ref().clone())
+                                .unwrap_or_else(|| bounds.ubs.clone()),
+                        }
+                        .into(),
+                    )
+                }
+            }
+        }
     }
 }

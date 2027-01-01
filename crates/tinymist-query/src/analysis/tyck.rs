@@ -17,11 +17,15 @@ use crate::{
 
 mod apply;
 mod docs;
+mod flow;
 mod select;
+mod solver;
 mod syntax;
 
 pub(crate) use apply::*;
+pub(crate) use flow::*;
 pub(crate) use select::*;
+pub(crate) use solver::*;
 
 /// Owns all type-check state for one stable dependency component.
 struct TypeEnv {
@@ -176,6 +180,8 @@ fn type_check(ei: ExprInfo, env: &mut TypeEnv) -> Arc<TypeInfo> {
         overwritten_vars: Default::default(),
         live_input_vars: Default::default(),
         input_contract_bounds: Default::default(),
+        solver: SolverState::default(),
+        flow_env: Default::default(),
     };
 
     let type_check_start = tinymist_std::time::Instant::now();
@@ -193,6 +199,19 @@ fn type_check(ei: ExprInfo, env: &mut TypeEnv) -> Arc<TypeInfo> {
 
     let elapsed = type_check_start.elapsed();
     crate::log_debug_ct!("Type checking on {:?} took {elapsed:?}", checker.ei.fid);
+
+    for expr in checker.ei.exports.values() {
+        if let Expr::Decl(decl) = expr
+            && !checker.info.scheme_roots.contains_key(decl)
+            && !checker.info.external_scheme_sources.contains_key(decl)
+            && let Some(var_bounds) = checker.info.vars.get(decl)
+        {
+            checker
+                .info
+                .scheme_roots
+                .insert(decl.clone(), var_bounds.as_type());
+        }
+    }
 
     Arc::new(checker.info)
 }
@@ -216,6 +235,8 @@ pub(crate) struct TypeChecker<'a> {
     // A binder remains live while the current flow value can still be the function input.
     live_input_vars: FxHashSet<DeclExpr>,
     input_contract_bounds: FxHashMap<DeclExpr, DynTypeBounds>,
+    solver: SolverState,
+    flow_env: NarrowMap,
 
     env: &'a mut TypeEnv,
 }
@@ -299,6 +320,7 @@ impl TypeChecker<'_> {
         crate::log_debug_ct!("get_var {decl:?}");
         let mut imported_docs = None;
         let mut imported_input_bounds = vec![];
+        let mut imported_scheme_source = None;
         let component_var = self.env.component_var(decl);
         let var = match self.info.vars.entry(decl.clone()) {
             Entry::Occupied(entry) => entry.get().var.clone(),
@@ -310,9 +332,10 @@ impl TypeChecker<'_> {
                 } else {
                     let name = decl.name().clone();
                     let init = Self::external_var_bounds(self.env, self.ei.fid, decl, &name)
-                        .map(|(bounds, docs, input_bounds)| {
+                        .map(|(bounds, docs, input_bounds, scheme_source)| {
                             imported_docs = docs;
                             imported_input_bounds = input_bounds;
+                            imported_scheme_source = scheme_source;
                             bounds
                         })
                         .unwrap_or_default();
@@ -329,9 +352,21 @@ impl TypeChecker<'_> {
                 }
             }
         };
+        let is_local_decl = decl
+            .file_id()
+            .is_none_or(|fid| Self::same_file_id(fid, self.ei.fid));
+        if is_local_decl {
+            self.record_var_level(decl, self.solver.current_level);
+        }
 
         if let Some(docs) = imported_docs {
             self.info.var_docs.entry(decl.clone()).or_insert(docs);
+        }
+        if let Some(source) = imported_scheme_source {
+            self.info
+                .external_scheme_sources
+                .entry(decl.clone())
+                .or_insert(source);
         }
         for bounds in imported_input_bounds {
             self.info
@@ -363,6 +398,7 @@ impl TypeChecker<'_> {
         DynTypeBounds,
         Option<Arc<UntypedDefDocs>>,
         Vec<TypeVarBounds>,
+        Option<(Arc<TypeInfo>, DeclExpr)>,
     )> {
         let fid = decl.file_id()?;
         if fid == current_fid {
@@ -382,12 +418,13 @@ impl TypeChecker<'_> {
 
         let ext_ty = ext_type_info.vars.get(decl)?.as_type();
         let docs = ext_type_info.var_docs.get(decl).cloned();
+        let scheme_source = Some((ext_type_info.clone(), decl.clone()));
 
         let def = ext_type_info.simplify(ext_ty, true);
         let input_bounds = Self::copy_external_input_bounds(&ext_type_info, &def);
         let mut bounds = DynTypeBounds::default();
         bounds.lbs.insert_mut(def);
-        Some((bounds, docs, input_bounds))
+        Some((bounds, docs, input_bounds, scheme_source))
     }
 
     #[allow(clippy::mutable_key_type)]
@@ -525,6 +562,20 @@ impl TypeChecker<'_> {
             Ty::Unary(unary) => {
                 Self::collect_signature_input_binders(&unary.lhs, escaped, seen, traversed, binders)
             }
+            Ty::Neg(inner) => {
+                Self::collect_signature_input_binders(inner, escaped, seen, traversed, binders)
+            }
+            Ty::Inter(types) => {
+                for ty in types.iter() {
+                    Self::collect_signature_input_binders(ty, escaped, seen, traversed, binders);
+                }
+            }
+            Ty::WithRecord(ext) => {
+                Self::collect_signature_input_binders(&ext.base, escaped, seen, traversed, binders);
+                for ty in ext.fields.types.iter() {
+                    Self::collect_signature_input_binders(ty, escaped, seen, traversed, binders);
+                }
+            }
             Ty::Binary(binary) => {
                 let [lhs, rhs] = binary.operands();
                 Self::collect_signature_input_binders(lhs, escaped, seen, traversed, binders);
@@ -599,6 +650,18 @@ impl TypeChecker<'_> {
             }
             Ty::Select(select) => Self::collect_input_binders(&select.ty, seen, traversed, binders),
             Ty::Unary(unary) => Self::collect_input_binders(&unary.lhs, seen, traversed, binders),
+            Ty::Neg(inner) => Self::collect_input_binders(inner, seen, traversed, binders),
+            Ty::Inter(types) => {
+                for ty in types.iter() {
+                    Self::collect_input_binders(ty, seen, traversed, binders);
+                }
+            }
+            Ty::WithRecord(ext) => {
+                Self::collect_input_binders(&ext.base, seen, traversed, binders);
+                for ty in ext.fields.types.iter() {
+                    Self::collect_input_binders(ty, seen, traversed, binders);
+                }
+            }
             Ty::Binary(binary) => {
                 let [lhs, rhs] = binary.operands();
                 Self::collect_input_binders(lhs, seen, traversed, binders);
@@ -808,14 +871,83 @@ impl TypeChecker<'_> {
                 name: binder.name.clone(),
                 def: fresh_def.clone(),
             };
+            let fresh_ubs: Vec<Ty> = bounds.ubs.clone();
             let fresh = TypeVarBounds::new(fresh, DynTypeBounds::from(bounds));
             let fresh_var = fresh.var.clone();
             self.info.vars.insert(fresh_def, fresh);
+            // Keep bidirectional Var<->Var edges intact: any variable `w` that had
+            // `binder <: w` before `binder` was overwritten must now point back to `fresh_var`.
+            for ub in fresh_ubs {
+                if let Ty::Var(w) = ub
+                    && let Some(w_entry) = self.info.vars.get(&w.def)
+                {
+                    let mut wb = w_entry.bounds.bounds().write();
+                    let new_lbs: Vec<Ty> = wb
+                        .lbs
+                        .iter()
+                        .map(|t| Self::replace_var(t.clone(), &binder, Ty::Var(fresh_var.clone())))
+                        .collect();
+                    wb.lbs = new_lbs.into_iter().collect();
+                    wb.lbs.insert_mut(Ty::Var(fresh_var.clone()));
+                }
+            }
             replacements.push((binder.clone(), fresh_var));
             scope.insert(binder.def.clone());
         }
 
         if !replacements.is_empty() {
+            for (original, replacement) in &replacements {
+                let lv = self.var_level(&original.def);
+                self.record_var_level(&replacement.def, lv);
+            }
+            // Also update references to rebound parameters inside sibling parameter
+            // bounds (e.g. `element(ctx, element-func)` where `element-func` is called
+            // with `ctx` before `ctx` is reassigned).
+            let mut sibling_defs = Vec::new();
+            let mut seen_s = FxHashSet::default();
+            let mut traversed_s = FxHashSet::default();
+            for input in sig.inputs() {
+                Self::collect_input_binders(
+                    input,
+                    &mut seen_s,
+                    &mut traversed_s,
+                    &mut sibling_defs,
+                );
+            }
+            for sibling in sibling_defs {
+                if self.overwritten_vars.contains(&sibling.def) {
+                    continue;
+                }
+                if let Some(entry) = self.info.vars.get(&sibling.def) {
+                    let mut b = entry.bounds.bounds().write();
+                    let new_lbs: Vec<Ty> = b
+                        .lbs
+                        .iter()
+                        .map(|t| {
+                            let mut cur = t.clone();
+                            for (original, replacement) in &replacements {
+                                cur =
+                                    Self::replace_var(cur, original, Ty::Var(replacement.clone()));
+                            }
+                            cur
+                        })
+                        .collect();
+                    let new_ubs: Vec<Ty> = b
+                        .ubs
+                        .iter()
+                        .map(|t| {
+                            let mut cur = t.clone();
+                            for (original, replacement) in &replacements {
+                                cur =
+                                    Self::replace_var(cur, original, Ty::Var(replacement.clone()));
+                            }
+                            cur
+                        })
+                        .collect();
+                    b.lbs = new_lbs.into_iter().collect();
+                    b.ubs = new_ubs.into_iter().collect();
+                }
+            }
             let mut inputs = sig.inputs.as_ref().clone();
             for input in &mut inputs {
                 for (original, replacement) in &replacements {
@@ -907,6 +1039,18 @@ impl TypeChecker<'_> {
             }
             Ty::Select(sel) => Self::collect_type_vars(&sel.ty, vars, binders),
             Ty::Unary(unary) => Self::collect_type_vars(&unary.lhs, vars, binders),
+            Ty::Neg(inner) => Self::collect_type_vars(inner, vars, binders),
+            Ty::Inter(types) => {
+                for ty in types.iter() {
+                    Self::collect_type_vars(ty, vars, binders);
+                }
+            }
+            Ty::WithRecord(ext) => {
+                Self::collect_type_vars(&ext.base, vars, binders);
+                for ty in ext.fields.types.iter() {
+                    Self::collect_type_vars(ty, vars, binders);
+                }
+            }
             Ty::Binary(binary) => {
                 let [lhs, rhs] = binary.operands();
                 Self::collect_type_vars(lhs, vars, binders);
@@ -922,225 +1066,7 @@ impl TypeChecker<'_> {
     }
 
     fn constrain(&mut self, lhs: &Ty, rhs: &Ty) {
-        static FLOW_STROKE_DICT_TYPE: LazyLock<Ty> =
-            LazyLock::new(|| Ty::Dict(FLOW_STROKE_DICT.clone()));
-        static FLOW_MARGIN_DICT_TYPE: LazyLock<Ty> =
-            LazyLock::new(|| Ty::Dict(FLOW_MARGIN_DICT.clone()));
-        static FLOW_INSET_DICT_TYPE: LazyLock<Ty> =
-            LazyLock::new(|| Ty::Dict(FLOW_INSET_DICT.clone()));
-        static FLOW_OUTSET_DICT_TYPE: LazyLock<Ty> =
-            LazyLock::new(|| Ty::Dict(FLOW_OUTSET_DICT.clone()));
-        static FLOW_RADIUS_DICT_TYPE: LazyLock<Ty> =
-            LazyLock::new(|| Ty::Dict(FLOW_RADIUS_DICT.clone()));
-        static FLOW_TEXT_FONT_DICT_TYPE: LazyLock<Ty> =
-            LazyLock::new(|| Ty::Dict(FLOW_TEXT_FONT_DICT.clone()));
-
-        fn type_value_instance(ty: &Ty) -> Option<Ty> {
-            match ty {
-                Ty::Builtin(ty @ BuiltinTy::Type(..)) => Some(Ty::Builtin(ty.clone())),
-                Ty::Value(val) => match val.val {
-                    Value::Type(ty) => Some(Ty::Builtin(BuiltinTy::Type(ty))),
-                    _ => None,
-                },
-                _ => None,
-            }
-        }
-
-        if lhs == rhs {
-            return;
-        }
-
-        match (lhs, rhs) {
-            (Ty::Var(v), Ty::Var(w)) => {
-                if v.def == w.def {
-                    return;
-                }
-                let Some(rhs) = self.info.vars.get(&w.def) else {
-                    return;
-                };
-                match &rhs.bounds {
-                    FlowVarKind::Strong(bounds) | FlowVarKind::Weak(bounds) => {
-                        bounds.write().lbs.insert_mut(Ty::Var(v.clone()));
-                    }
-                }
-                self.record_input_lower_bound(&w.def, Ty::Var(v.clone()));
-            }
-            (Ty::Var(v), rhs) => {
-                crate::log_debug_ct!("constrain var {v:?} ⪯ {rhs:?}");
-                let Some(w) = self.info.vars.get_mut(&v.def) else {
-                    return;
-                };
-                // strict constraint on upper bound
-                let bound = rhs.clone();
-                match &w.bounds {
-                    FlowVarKind::Strong(w) | FlowVarKind::Weak(w) => {
-                        let mut w = w.write();
-                        w.ubs.insert_mut(bound.clone());
-                    }
-                }
-                self.record_input_upper_bound(&v.def, bound);
-            }
-            (lhs, Ty::Var(v)) => {
-                let Some(w) = self.info.vars.get(&v.def) else {
-                    return;
-                };
-                let bound = self.weaken_constraint(lhs, &w.bounds);
-                crate::log_debug_ct!("constrain var {v:?} ⪰ {bound:?}");
-                match &w.bounds {
-                    FlowVarKind::Strong(v) | FlowVarKind::Weak(v) => {
-                        let mut v = v.write();
-                        v.lbs.insert_mut(bound.clone());
-                    }
-                };
-                self.record_input_lower_bound(&v.def, bound);
-            }
-            (Ty::Select(sel), rhs) => {
-                // Constrain field access `base.field` by constraining `base` with a record type
-                // that contains the field. This enables propagating expected types back into
-                // dictionary literals, e.g. `(cjk: "")` from `fonts.cjk` used as `text(font:
-                // ...)`.
-                let dict = Ty::Dict(RecordTy::new(vec![(sel.select.clone(), rhs.clone())]));
-                self.constrain(sel.ty.as_ref(), &dict);
-            }
-            (Ty::Array(lhs), Ty::Array(rhs)) => {
-                self.constrain(lhs, rhs);
-            }
-            (Ty::Tuple(lhs), Ty::Array(rhs)) => {
-                for lhs in lhs.iter() {
-                    self.constrain(lhs, rhs);
-                }
-            }
-            (Ty::Tuple(lhs), Ty::Tuple(rhs)) => {
-                self.constrain_tuple_positions(lhs, rhs.iter());
-            }
-            (Ty::Tuple(lhs), Ty::Pattern(rhs)) => {
-                self.constrain_tuple_positions(lhs, rhs.positional_params());
-            }
-            (Ty::Dict(lhs), Ty::Dict(rhs)) => {
-                for (key, lhs, rhs) in lhs.common_iface_fields(rhs) {
-                    crate::log_debug_ct!("constrain record item {key} {lhs:?} ⪯ {rhs:?}");
-                    self.constrain(lhs, rhs);
-                    // if !sl.is_detached() {
-                    //     self.info.witness_at_most(*sl, rhs.clone());
-                    // }
-                    // if !sr.is_detached() {
-                    //     self.info.witness_at_least(*sr, lhs.clone());
-                    // }
-                }
-            }
-            (Ty::Union(types), rhs) => {
-                for ty in types.iter() {
-                    self.constrain(ty, rhs);
-                }
-            }
-            (lhs, Ty::Union(types)) => {
-                for ty in types.iter() {
-                    self.constrain(lhs, ty);
-                }
-            }
-            (lhs, Ty::Builtin(BuiltinTy::Stroke)) => {
-                // empty array is also a constructing dict but we can safely ignore it during
-                // type checking, since no fields are added yet.
-                if lhs.is_dict() {
-                    self.constrain(lhs, &FLOW_STROKE_DICT_TYPE);
-                }
-            }
-            (Ty::Builtin(BuiltinTy::Stroke), rhs) => {
-                if rhs.is_dict() {
-                    self.constrain(&FLOW_STROKE_DICT_TYPE, rhs);
-                }
-            }
-            (lhs, Ty::Builtin(BuiltinTy::Margin)) => {
-                if lhs.is_dict() {
-                    self.constrain(lhs, &FLOW_MARGIN_DICT_TYPE);
-                }
-            }
-            (Ty::Builtin(BuiltinTy::Margin), rhs) => {
-                if rhs.is_dict() {
-                    self.constrain(&FLOW_MARGIN_DICT_TYPE, rhs);
-                }
-            }
-            (lhs, Ty::Builtin(BuiltinTy::Inset)) => {
-                if lhs.is_dict() {
-                    self.constrain(lhs, &FLOW_INSET_DICT_TYPE);
-                }
-            }
-            (Ty::Builtin(BuiltinTy::Inset), rhs) => {
-                if rhs.is_dict() {
-                    self.constrain(&FLOW_INSET_DICT_TYPE, rhs);
-                }
-            }
-            (lhs, Ty::Builtin(BuiltinTy::Outset)) => {
-                if lhs.is_dict() {
-                    self.constrain(lhs, &FLOW_OUTSET_DICT_TYPE);
-                }
-            }
-            (Ty::Builtin(BuiltinTy::Outset), rhs) => {
-                if rhs.is_dict() {
-                    self.constrain(&FLOW_OUTSET_DICT_TYPE, rhs);
-                }
-            }
-            (lhs, Ty::Builtin(BuiltinTy::Radius)) => {
-                if lhs.is_dict() {
-                    self.constrain(lhs, &FLOW_RADIUS_DICT_TYPE);
-                }
-            }
-            (Ty::Builtin(BuiltinTy::Radius), rhs) => {
-                if rhs.is_dict() {
-                    self.constrain(&FLOW_RADIUS_DICT_TYPE, rhs);
-                }
-            }
-            (lhs, Ty::Builtin(BuiltinTy::TextFont)) => {
-                if lhs.is_dict() {
-                    self.constrain(lhs, &FLOW_TEXT_FONT_DICT_TYPE);
-                }
-            }
-            (Ty::Builtin(BuiltinTy::TextFont), rhs) => {
-                if rhs.is_dict() {
-                    self.constrain(&FLOW_TEXT_FONT_DICT_TYPE, rhs);
-                }
-            }
-            (Ty::Unary(lhs), Ty::Unary(rhs)) if lhs.op == rhs.op => {
-                // todo: more information could be extracted from unary constraint structure
-                // e.g. type(l) == type(r)
-                self.constrain(&lhs.lhs, &rhs.lhs);
-            }
-            (Ty::Unary(lhs), rhs) if lhs.op == UnaryOp::TypeOf => {
-                if let Some(rhs) = type_value_instance(rhs) {
-                    crate::log_debug_ct!("constrain type of {lhs:?} ⪯ {rhs:?}");
-                    self.constrain(&lhs.lhs, &rhs);
-                }
-            }
-            (lhs, Ty::Unary(rhs)) if rhs.op == UnaryOp::TypeOf => {
-                if let Some(lhs) = type_value_instance(lhs) {
-                    crate::log_debug_ct!(
-                        "constrain type of {lhs:?} ⪯ {rhs:?} {:?}",
-                        matches!(lhs, Ty::Builtin(..)),
-                    );
-                    self.constrain(&lhs, &rhs.lhs);
-                }
-            }
-            (Ty::Func(lhs), Ty::Func(rhs)) => {
-                crate::log_debug_ct!("constrain func {lhs:?} ⪯ {rhs:?}");
-                self.constrain_sig_inputs(lhs, rhs, None);
-            }
-            (Ty::Value(lhs), rhs) => {
-                crate::log_debug_ct!("constrain value {lhs:?} ⪯ {rhs:?}");
-                let _ = TypeInfo::witness_at_most;
-                // if !lhs.1.is_detached() {
-                //     self.info.witness_at_most(lhs.1, rhs.clone());
-                // }
-            }
-            (lhs, Ty::Value(rhs)) => {
-                crate::log_debug_ct!("constrain value {lhs:?} ⪯ {rhs:?}");
-                // if !rhs.1.is_detached() {
-                //     self.info.witness_at_least(rhs.1, lhs.clone());
-                // }
-            }
-            _ => {
-                crate::log_debug_ct!("constrain {lhs:?} ⪯ {rhs:?}");
-            }
-        }
+        self.constrain_sub(lhs, rhs);
     }
 
     fn constrain_tuple_positions<'a>(
@@ -1246,15 +1172,22 @@ impl TypeChecker<'_> {
     }
 
     fn fixed_spread_len(&self, ty: &Ty) -> Option<usize> {
+        self.fixed_spread_len_rec(ty, &mut FxHashSet::default())
+    }
+
+    fn fixed_spread_len_rec(&self, ty: &Ty, visited: &mut FxHashSet<DeclExpr>) -> Option<usize> {
         match ty {
             Ty::Tuple(elems) => Some(elems.len()),
             Ty::Args(args) if args.rest_param().is_none() => Some(args.positional_params().len()),
             Ty::Var(var) => {
+                if !visited.insert(var.def.clone()) {
+                    return None;
+                }
                 let bounds = self.info.vars.get(&var.def)?;
                 let lbs = bounds.bounds.bounds().read().lbs.clone();
                 let mut len = None;
                 for lb in lbs.iter() {
-                    let next = self.fixed_spread_len(lb)?;
+                    let next = self.fixed_spread_len_rec(lb, visited)?;
                     if len.is_some_and(|prev| prev != next) {
                         return None;
                     }
@@ -1265,7 +1198,7 @@ impl TypeChecker<'_> {
             Ty::Let(bounds) => {
                 let mut len = None;
                 for lb in bounds.lbs.iter() {
-                    let next = self.fixed_spread_len(lb)?;
+                    let next = self.fixed_spread_len_rec(lb, visited)?;
                     if len.is_some_and(|prev| prev != next) {
                         return None;
                     }
@@ -1278,6 +1211,16 @@ impl TypeChecker<'_> {
     }
 
     fn collect_spread_pos_candidates(&self, ty: &Ty, idx: usize, candidates: &mut Vec<Ty>) {
+        self.collect_spread_pos_candidates_rec(ty, idx, candidates, &mut FxHashSet::default());
+    }
+
+    fn collect_spread_pos_candidates_rec(
+        &self,
+        ty: &Ty,
+        idx: usize,
+        candidates: &mut Vec<Ty>,
+        visited: &mut FxHashSet<DeclExpr>,
+    ) {
         match ty {
             Ty::Array(elem) => candidates.push(elem.as_ref().clone()),
             Ty::Tuple(elems) => {
@@ -1291,16 +1234,19 @@ impl TypeChecker<'_> {
                 }
             }
             Ty::Var(var) => {
+                if !visited.insert(var.def.clone()) {
+                    return;
+                }
                 if let Some(bounds) = self.info.vars.get(&var.def) {
                     let lbs = bounds.bounds.bounds().read().lbs.clone();
                     for lb in lbs.iter() {
-                        self.collect_spread_pos_candidates(lb, idx, candidates);
+                        self.collect_spread_pos_candidates_rec(lb, idx, candidates, visited);
                     }
                 }
             }
             Ty::Let(bounds) => {
                 for lb in bounds.lbs.iter() {
-                    self.collect_spread_pos_candidates(lb, idx, candidates);
+                    self.collect_spread_pos_candidates_rec(lb, idx, candidates, visited);
                 }
             }
             _ => {}
@@ -1343,6 +1289,8 @@ impl TypeChecker<'_> {
         Self::collect_type_vars(lhs, &mut vars, &mut binders);
         for binder in binders {
             self.live_input_vars.remove(&binder.def);
+            self.flow_env.remove(&binder.def);
+            self.info.invalidate_scheme(&binder.def);
         }
     }
 
@@ -1444,6 +1392,12 @@ impl TypeChecker<'_> {
                 }
                 Ty::Select(sel) => stack.push(&sel.ty),
                 Ty::Unary(unary) => stack.push(&unary.lhs),
+                Ty::Neg(inner) => stack.push(inner),
+                Ty::Inter(types) => stack.extend(types.iter()),
+                Ty::WithRecord(ext) => {
+                    stack.push(&ext.base);
+                    stack.extend(ext.fields.types.iter());
+                }
                 Ty::Binary(binary) => {
                     let [lhs, rhs] = binary.operands();
                     stack.push(lhs);
@@ -1535,8 +1489,17 @@ impl TypeChecker<'_> {
                 self.weaken(&v.then);
                 self.weaken(&v.else_);
             }
-            Ty::Union(v) => {
+            Ty::Union(v) | Ty::Inter(v) => {
                 for ty in v.iter() {
+                    self.weaken(ty);
+                }
+            }
+            Ty::Neg(inner) => {
+                self.weaken(inner);
+            }
+            Ty::WithRecord(ext) => {
+                self.weaken(&ext.base);
+                for ty in ext.fields.types.iter() {
                     self.weaken(ty);
                 }
             }
@@ -1581,13 +1544,18 @@ struct FunctionResultantCloser<'a> {
     params: FxHashSet<DeclExpr>,
     visiting: FxHashSet<DeclExpr>,
     visited: usize,
+    steps: usize,
+    depth: usize,
     environment: usize,
     environments: FxHashMap<(usize, FunctionResultantEnvironmentTransition), usize>,
-    memo: FxHashMap<(usize, Ty, bool), Option<Ty>>,
+    var_memo: FxHashMap<(usize, DeclExpr, bool), Option<Ty>>,
+    node_memo: FxHashMap<(usize, std::mem::Discriminant<Ty>, usize, bool), Option<Ty>>,
 }
 
 impl<'a> FunctionResultantCloser<'a> {
     const NODE_BUDGET: usize = 4096;
+    const STEP_BUDGET: usize = 16_384;
+    const MAX_DEPTH: usize = 48;
 
     fn new(vars: &'a FxHashMap<DeclExpr, TypeVarBounds>, params: FxHashSet<DeclExpr>) -> Self {
         Self {
@@ -1595,9 +1563,12 @@ impl<'a> FunctionResultantCloser<'a> {
             params,
             visiting: FxHashSet::default(),
             visited: 0,
+            steps: 0,
+            depth: 0,
             environment: 0,
             environments: FxHashMap::default(),
-            memo: FxHashMap::default(),
+            var_memo: FxHashMap::default(),
+            node_memo: FxHashMap::default(),
         }
     }
 
@@ -1701,7 +1672,10 @@ impl<'a> FunctionResultantCloser<'a> {
         let ubs = bounds
             .ubs
             .iter()
-            .map(|bound| self.mutate(bound, true).unwrap_or_else(|| bound.clone()))
+            .map(|bound| match bound {
+                Ty::Var(_) => bound.clone(),
+                _ => self.mutate(bound, true).unwrap_or_else(|| bound.clone()),
+            })
             .collect();
         TypeBounds { lbs, ubs }
     }
@@ -1709,13 +1683,46 @@ impl<'a> FunctionResultantCloser<'a> {
 
 impl TyMutator for FunctionResultantCloser<'_> {
     fn mutate(&mut self, ty: &Ty, pol: bool) -> Option<Ty> {
-        let key = (self.environment, ty.clone(), pol);
-        if let Some(result) = self.memo.get(&key) {
+        self.steps += 1;
+        if self.steps > Self::STEP_BUDGET
+            || self.visited > Self::NODE_BUDGET
+            || self.depth >= Self::MAX_DEPTH
+        {
+            return None;
+        }
+
+        let env = self.environment;
+        if let Ty::Var(var) = ty {
+            let key = (env, var.def.clone(), pol);
+            if let Some(result) = self.var_memo.get(&key) {
+                return result.clone();
+            }
+            self.depth += 1;
+            let result = if matches!(var.def.as_ref(), Decl::Generated(_))
+                && (!pol
+                    || self
+                        .vars
+                        .get(&var.def)
+                        .is_some_and(|b| b.bounds.bounds().read().lbs.is_empty()))
+            {
+                None
+            } else {
+                self.lower_bounds_of(var)
+            };
+            self.depth -= 1;
+            self.var_memo.insert(key, result.clone());
+            return result;
+        }
+
+        let node_key = ty.interned_id().map(|(disc, addr)| (env, disc, addr, pol));
+        if let Some(key) = node_key
+            && let Some(result) = self.node_memo.get(&key)
+        {
             return result.clone();
         }
 
+        self.depth += 1;
         let result = match ty {
-            Ty::Var(var) => self.lower_bounds_of(var),
             Ty::Let(bounds) => Some(Ty::Let(Interned::new(self.close_bounds(bounds)))),
             Ty::Func(sig) => self
                 .close_scoped_sig(sig, pol)
@@ -1725,7 +1732,11 @@ impl TyMutator for FunctionResultantCloser<'_> {
                 .map(|sig| Ty::Pattern(Interned::new(sig))),
             _ => self.mutate_rec(ty, pol),
         };
-        self.memo.insert(key, result.clone());
+        self.depth -= 1;
+
+        if let Some(key) = node_key {
+            self.node_memo.insert(key, result.clone());
+        }
         result
     }
 }
@@ -1796,12 +1807,25 @@ impl Joiner {
 
     fn is_none_like(ty: &Ty) -> bool {
         use typst::foundations::{NoneValue, Type, Value};
+        use typst::syntax::ast::BinOp;
         match ty {
             Ty::Builtin(
                 BuiltinTy::Space | BuiltinTy::None | BuiltinTy::Clause | BuiltinTy::FlowNone,
             ) => true,
             Ty::Builtin(BuiltinTy::Type(ty)) => *ty == Type::of::<NoneValue>(),
             Ty::Value(v) => matches!(v.val, Value::None),
+            Ty::Binary(bin)
+                if matches!(
+                    bin.op,
+                    BinOp::Assign
+                        | BinOp::AddAssign
+                        | BinOp::SubAssign
+                        | BinOp::MulAssign
+                        | BinOp::DivAssign
+                ) =>
+            {
+                true
+            }
             _ => false,
         }
     }
@@ -1897,6 +1921,74 @@ impl Joiner {
             self.definite = Ty::Builtin(BuiltinTy::Content(None));
             return;
         }
+        // Typst block collection join semantics (`{ e1; e2 }`):
+        match (&self.definite, &child) {
+            // Preserve a known tuple/array even if a sibling expression inferred `Any`
+            // (e.g. a CeTZ draw block mixing an opaque helper call with `get-ctx(...)`).
+            (Ty::Tuple(_), Ty::Any) | (Ty::Array(_), Ty::Any) => {
+                return;
+            }
+            (Ty::Tuple(a), Ty::Tuple(b)) => {
+                if a.len() + b.len() <= 64 {
+                    let mut elems = Vec::with_capacity(a.len() + b.len());
+                    elems.extend(a.iter().cloned());
+                    elems.extend(b.iter().cloned());
+                    self.definite = Ty::Tuple(elems.into());
+                } else {
+                    let merged: Vec<Ty> = a.iter().chain(b.iter()).cloned().collect();
+                    let elem = Ty::from_types(merged.into_iter());
+                    self.definite = Ty::Array(elem.into());
+                }
+                return;
+            }
+            (Ty::Tuple(a), Ty::Array(b)) => {
+                let mut elems = Vec::with_capacity(a.len() + 1);
+                elems.extend(a.iter().cloned());
+                elems.push(Ty::Unary(TypeUnary::new(
+                    UnaryOp::Spread,
+                    Ty::Array(b.clone()),
+                )));
+                self.definite = Ty::Tuple(elems.into());
+                return;
+            }
+            (Ty::Array(a), Ty::Tuple(b)) => {
+                let mut elems = Vec::with_capacity(b.len() + 1);
+                elems.push(Ty::Unary(TypeUnary::new(
+                    UnaryOp::Spread,
+                    Ty::Array(a.clone()),
+                )));
+                elems.extend(b.iter().cloned());
+                self.definite = Ty::Tuple(elems.into());
+                return;
+            }
+            (Ty::Array(a), Ty::Array(b)) => {
+                let elem = Ty::from_types([a.as_ref().clone(), b.as_ref().clone()].into_iter());
+                self.definite = Ty::Array(elem.into());
+                return;
+            }
+            (Ty::Dict(a), Ty::Dict(b)) => {
+                self.definite = Ty::Dict(a.merge_override(b));
+                return;
+            }
+            (Ty::WithRecord(a), Ty::Dict(b)) => {
+                self.definite =
+                    Ty::WithRecord(RecordExtTy::new(a.base.clone(), a.fields.merge_override(b)));
+                return;
+            }
+            (Ty::Dict(a), Ty::WithRecord(b)) => {
+                let base = match b.base.as_ref() {
+                    Ty::Dict(base_dict) => Ty::Dict(a.merge_override(base_dict)),
+                    other => Ty::Binary(TypeBinary::new(
+                        typst::syntax::ast::BinOp::Add,
+                        Ty::Dict(a.clone()),
+                        other.clone(),
+                    )),
+                };
+                self.definite = Ty::WithRecord(RecordExtTy::new(base.into(), b.fields.clone()));
+                return;
+            }
+            _ => {}
+        }
 
         match (child, &self.definite) {
             (Ty::Any, _) => self.definite = Ty::Any,
@@ -1935,6 +2027,14 @@ impl Joiner {
             (Ty::If(..), _) => self.definite = Ty::undef(),
             (Ty::Union(types), Ty::Builtin(BuiltinTy::None)) => self.definite = Ty::Union(types),
             (Ty::Union(..), _) => self.definite = Ty::undef(),
+            (Ty::Inter(types), Ty::Builtin(BuiltinTy::None)) => self.definite = Ty::Inter(types),
+            (Ty::Inter(..), _) => self.definite = Ty::undef(),
+            (Ty::Neg(inner), Ty::Builtin(BuiltinTy::None)) => self.definite = Ty::Neg(inner),
+            (Ty::Neg(..), _) => self.definite = Ty::undef(),
+            (Ty::WithRecord(ext), Ty::Builtin(BuiltinTy::None)) => {
+                self.definite = Ty::WithRecord(ext)
+            }
+            (Ty::WithRecord(..), _) => self.definite = Ty::undef(),
             (Ty::Let(bounds), Ty::Builtin(BuiltinTy::None)) => self.definite = Ty::Let(bounds),
             (Ty::Let(..), _) => self.definite = Ty::undef(),
             (Ty::Param(param), Ty::Builtin(BuiltinTy::None)) => self.definite = Ty::Param(param),

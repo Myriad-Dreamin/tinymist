@@ -1023,8 +1023,8 @@ impl ExprWorker<'_> {
     }
 
     fn check_destruct_assign(&mut self, typed: ast::DestructAssignment) -> Expr {
-        let pat = Expr::Pattern(self.check_pattern(typed.pattern()));
         let val = self.check(typed.value());
+        let pat = Expr::Pattern(self.check_pattern(typed.pattern()));
         let inst = BinInst::new(ast::BinOp::Assign, pat, val);
         Expr::Binary(inst)
     }

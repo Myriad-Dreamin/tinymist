@@ -15,4 +15,4 @@ input_file: crates/tinymist-query/src/fixtures/type_check/fn_named2.typ
 32..33 -> @a
 39..40 -> @x
 43..46 -> @foo
-43..48 -> @val
+43..48 -> 1
