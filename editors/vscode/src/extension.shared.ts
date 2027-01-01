@@ -48,8 +48,15 @@ function configureEditorAndLanguage(context: ExtensionContext, trait: TinymistTr
   extensionState.features.preview = !isWeb && config.previewFeature === "enable";
   extensionState.features.wordSeparator = config.configureDefaultWordSeparator !== "disable";
   extensionState.features.devKit = isDevMode || config.devKit === "enable";
-  extensionState.features.dragAndDrop = !isWeb && config.dragAndDrop === "enable";
-  extensionState.features.copyAndPaste = !isWeb && config.copyAndPaste === "enable";
+  // The drag-and-drop / copy-and-paste providers rely on the drop/paste edit
+  // APIs introduced in VS Code 1.97. Disable them gracefully on older editors
+  // instead of failing to activate the extension.
+  const supportsDropPasteEdit =
+    typeof vscode.languages.registerDocumentPasteEditProvider === "function";
+  extensionState.features.dragAndDrop =
+    !isWeb && supportsDropPasteEdit && config.dragAndDrop === "enable";
+  extensionState.features.copyAndPaste =
+    !isWeb && supportsDropPasteEdit && config.copyAndPaste === "enable";
   extensionState.features.onEnter = !isWeb && !!config.onEnterEvent;
   extensionState.features.renderDocs = !isWeb && config.renderDocs === "enable";
 
