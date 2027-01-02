@@ -66,10 +66,9 @@ impl SemanticRequest for CodeLensRequest {
             vec!["more".into()],
         );
 
+        // Both export commands deserialize their first argument as a PathBuf.
         if !ctx.analysis.support_client_codelens
-            && let Some(uri) = path_to_url(&self.path)
-                .ok()
-                .and_then(|u| serde_json::to_value(u).ok())
+            && let Ok(path) = serde_json::to_value(self.path)
         {
             res.push(CodeLens {
                 range: doc_start,
@@ -86,12 +85,37 @@ impl SemanticRequest for CodeLensRequest {
                         "tinymist.exportPdf"
                     }
                     .to_string(),
-                    arguments: Some(vec![uri]),
+                    arguments: Some(vec![path]),
                 }),
                 data: None,
             })
         }
 
         Some(res)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{run_with_ctx, run_with_sources};
+
+    #[test]
+    fn fallback_export_lens_passes_the_document_path() {
+        for (html, expected) in [(false, "tinymist.exportPdf"), (true, "tinymist.exportHtml")] {
+            run_with_sources("// path: résumé #1.typ\n= Test", |verse, path| {
+                if html {
+                    verse.features = typst::Features::from_iter([typst::Feature::Html]);
+                }
+                run_with_ctx(verse, path, &|ctx, path| {
+                    let request = CodeLensRequest { path: path.clone() };
+                    let lenses = request.request(ctx).unwrap();
+                    assert_eq!(lenses.len(), 1);
+                    let command = lenses[0].command.as_ref().unwrap();
+                    assert_eq!(command.command, expected);
+                    assert_eq!(command.arguments, Some(vec![path.to_str().unwrap().into()]));
+                });
+            });
+        }
     }
 }
