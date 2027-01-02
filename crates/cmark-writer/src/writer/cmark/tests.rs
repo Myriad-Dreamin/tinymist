@@ -43,6 +43,31 @@ fn autolink_preserves_url() {
 }
 
 #[test]
+fn inline_code_preserves_backtick_runs() {
+    for (content, expected) in [
+        ("a ` b", "``a ` b``"),
+        ("``a``", "``` ``a`` ```"),
+        ("`", "`` ` ``"),
+        (" a`b ", "``  a`b  ``"),
+    ] {
+        assert_eq!(render(&Node::InlineCode(content.into())), expected);
+    }
+}
+
+#[test]
+fn inline_code_writes_line_endings_as_spaces() {
+    for (content, expected) in [
+        ("a\nb", "`a b`"),
+        ("a\r\nb\rc", "`a b c`"),
+        // A first line of "```a" would open a fenced code block.
+        ("a\nb``c", "```a b``c```"),
+        ("\na`b\n", "``  a`b  ``"),
+    ] {
+        assert_eq!(render(&Node::InlineCode(content.into())), expected);
+    }
+}
+
+#[test]
 fn thematic_break_ends_with_newline() {
     let document = Node::Document(vec![
         Node::ThematicBreak,
